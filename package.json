@@ -6,11 +6,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/GazaliAhmad/causal-order-testing.git"
+    "url": "git+https://github.com/GazaliAhmad/causal-order-test.git"
   },
-  "homepage": "https://github.com/GazaliAhmad/causal-order-testing#readme",
+  "homepage": "https://github.com/GazaliAhmad/causal-order-test#readme",
   "bugs": {
-    "url": "https://github.com/GazaliAhmad/causal-order-testing/issues"
+    "url": "https://github.com/GazaliAhmad/causal-order-test/issues"
   },
   "type": "module",
   "sideEffects": false,

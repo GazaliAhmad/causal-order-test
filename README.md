@@ -4,7 +4,7 @@ Deterministic deployment-style runtime harness and fault-injection toolkit for `
 
 Status: ready for early use. The package is usable now, but the CLI and library surface may still evolve before `1.0.0`.
 
-## Relationship to `causal-order` and `@causal-order/dedupe`
+## Relationship to `causal-order`, `@causal-order/dedupe`, and `@causal-order/transport`
 
 `@causal-order/testing` is the deployment-style test harness for the `causal-order` ecosystem.
 
@@ -12,18 +12,38 @@ It is meant to exercise the runtime path around:
 
 - `causal-order`: the ordering core
 - `@causal-order/dedupe`: the duplicate-filtering layer in front of the ordering core
+- `@causal-order/transport`: transport implementations exercised through the adapter runtime
 
-In other words, this package is not another processing stage in the pipeline. It is the simulation, fault-injection, and runtime-validation harness used to test how `causal-order` and `@causal-order/dedupe` behave under realistic deployment pressure.
+In other words, this package is not another processing stage in the pipeline. It is the simulation, fault-injection, and runtime-validation harness used to test how `causal-order` and `@causal-order/dedupe` behave under realistic deployment pressure, and the adapter runtime is specifically intended to exercise `@causal-order/transport` implementations under the same harness.
 
 Conceptually:
 
 ```text
-simulated nodes -> @causal-order/dedupe -> causal-order
-         ^                                  
-         |                                  
-  @causal-order/testing
-  (workload, topology, faults, summaries)
+simulated nodes -> @causal-order/transport -> @causal-order/dedupe -> causal-order
+         ^                    ^
+         |                    |
+         +---- @causal-order/testing ----+
+              workload, faults, adapter runtime,
+              summaries, and runtime validation
 ```
+
+## Quickstart for `@causal-order/transport`
+
+If you want the full `/testing` suite to exercise `@causal-order/transport`, install the packages and run the adapter runtime against the published transport adapter entrypoint.
+
+```bash
+npm install @causal-order/testing @causal-order/transport @causal-order/dedupe causal-order
+causal-order-testing-adapter-runtime --adapter @causal-order/transport/testing --duration 20m --time-scale 60 --profile expected-production-3way-mesh
+```
+
+Then inspect the latest run:
+
+```bash
+causal-order-testing-latest
+causal-order-testing-summary artifacts/runs/<run-folder>
+```
+
+This path is meant for consumers who want to validate the real WebSocket + JSON transport implementation under the `/testing` suite without writing custom harness glue.
 
 ## What It Does
 
@@ -44,11 +64,9 @@ From npm as a user of the package:
 npm install @causal-order/testing @causal-order/dedupe causal-order
 ```
 
-From source while working on the package itself:
+If you want to test a transport package through the adapter runtime, install that package alongside `@causal-order/testing`.
 
-```bash
-npm install
-```
+For `@causal-order/transport`, use the quickstart above.
 
 ## Quick Start
 
@@ -172,74 +190,42 @@ export const createHarnessAdapter: HarnessAdapterFactory = async ({
 
 The adapter runtime accepts package specifiers, subpath exports, local file paths, and `file://` URLs through `--adapter`.
 
-## For Maintainers
+### What the Adapter Does
 
-This package is also the cleaned extraction of the repo harness originally used to validate the `causal-order` + `@causal-order/dedupe` runtime path, so it keeps repo-facing tooling and release scaffolding as well.
+The adapter runtime keeps ownership of:
 
-### Included
+- workload generation
+- event timing, duplication, and chaos shaping
+- dedupe and ordering evaluation
+- artifact generation and summary reporting
 
-- `src/deployment-runtime.ts`: baseline multi-node runtime harness
-- `src/deployment-runtime-rejoin.ts`: rejoin-aware runtime harness
-- `src/adapter-runtime.ts`: transport-adapter runtime harness
-- `src/adapter-types.ts`: public adapter contract types
-- `src/deployment-common.ts`: config parsing, workload profiles, artifact helpers, simulation utilities
-- `src/deployment-collector.ts`: collector and ordering pipeline
-- `src/deployment-node*.ts`: node simulators
-- `src/smoke-loopback-adapter.ts`: loopback adapter used by smoke coverage
-- `src/summarize-run.ts`, `src/compare-runs.ts`, `src/duplicate-leak-summary.ts`, `src/latest-summary.ts`: artifact readers
-- `profiles/`: bundled workload profile JSON files
+Your adapter is responsible for:
 
-### Local Development
+- starting the transport under test
+- accepting synthetic `SimulationEvent` values from the harness through `send()`
+- delivering those events through the real transport path
+- calling `onEvent()` with the events that come back out of the transport implementation
+- surfacing transport lifecycle and errors through `onPeerState()` and `onError()`
 
-If you are working on the package itself:
+That means an adapter should be thin glue around a transport implementation, not a second copy of the harness.
 
-```bash
-npm run build
-npm run test:smoke
-npm run ci
-npm run pack:check
-```
+### Testing `@causal-order/transport`
 
-The smoke test is intentionally lightweight. It verifies the packaged CLI help output, runs one tiny runtime pass, confirms the summary tools can read the produced artifact, and now also exercises the adapter runtime entrypoint with the bundled loopback adapter.
+`@causal-order/transport` publishes a ready-made adapter entrypoint at `@causal-order/transport/testing`.
 
-### First Manual npm Publish
+Use it when you want the `/testing` suite to drive the real transport implementation directly instead of writing a custom adapter. See the transport quickstart above for the install and runtime command.
 
-For the first publish, keep it manual before relying on GitHub Actions:
+## Applying It
 
-```bash
-npm login
-npm run release:check
-npm publish --access public
-```
+Use the baseline runtime when you want to stress the ordering and dedupe path with bundled workload profiles and fault injection.
 
-Recommended order:
+Use the rejoin runtime when you want to simulate dark nodes, recovery windows, and rejoin pacing.
 
-1. Push the repo to GitHub first.
-2. Run `npm login`.
-3. Run `npm run release:check`.
-4. Publish manually once with `npm publish --access public`.
-5. After the first successful publish, let the GitHub Actions publish workflow handle later releases.
+Use the adapter runtime when you already have a transport implementation and want to validate it under the same harness with a custom adapter.
 
-### GitHub Repo Setup
+Use the published `@causal-order/transport/testing` entrypoint when you specifically want the `/testing` suite to exercise `@causal-order/transport` directly.
 
-If you move this into its own GitHub repository, the current package metadata assumes:
-
-- repo: `https://github.com/GazaliAhmad/causal-order-testing`
-- package: `@causal-order/testing`
-
-Before first publish:
-
-1. Create the GitHub repository.
-2. Add an `NPM_TOKEN` repository secret with npm publish access.
-3. Push the default branch and confirm the `CI` workflow passes.
-4. Publish either with the `Publish` workflow or from a GitHub Release event.
-
-The repo includes:
-
-- `.github/workflows/ci.yml`: install, typecheck, build, and dry-run pack
-- `.github/workflows/publish.yml`: verified npm publish with provenance
-- `CONTRIBUTING.md`: local workflow and publish expectations
-- `CHANGELOG.md`: release history starter
+For repository-specific development and release workflow details, see [`CONTRIBUTING.md`](https://github.com/GazaliAhmad/causal-order-test/blob/main/CONTRIBUTING.md).
 
 ## Notes
 
