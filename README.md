@@ -32,6 +32,7 @@ This package gives you a deployment-style harness for stressing the `causal-orde
 - workload profiles
 - topology expansion through `--node-ids`
 - dark-node and jitter-node fault injection
+- adapter-driven transport simulation through a pluggable harness contract
 - rejoin-aware recovery pacing
 - run artifact generation and summary tooling
 
@@ -57,6 +58,12 @@ Run a short deployment-style simulation:
 causal-order-testing-runtime --duration 5m --time-scale 60 --profile expected-production-3way-mesh
 ```
 
+Run the same workload against a custom transport adapter:
+
+```bash
+causal-order-testing-adapter-runtime --adapter ./dist/my-harness-adapter.js --duration 5m --time-scale 60 --profile expected-production-3way-mesh
+```
+
 Then inspect the latest run:
 
 ```bash
@@ -80,6 +87,12 @@ Rejoin-aware runtime:
 causal-order-testing-runtime-rejoin --duration 20m --time-scale 60 --profile expected-production-mesh-dark-jitter --dark-nodes edge-b --jitter-nodes edge-c
 ```
 
+Adapter runtime:
+
+```bash
+causal-order-testing-adapter-runtime --adapter ./dist/my-harness-adapter.js --duration 20m --time-scale 60 --profile expected-production-3way-mesh
+```
+
 Summaries:
 
 ```bash
@@ -95,6 +108,12 @@ The package also exposes the reusable config and harness helpers:
 
 ```ts
 import {
+  type HarnessAdapter,
+  type HarnessAdapterFactory,
+  type HarnessAdapterOptions,
+  type HarnessError,
+  type HarnessEventContext,
+  type HarnessPeerState,
   buildConfig,
   buildRejoinHarnessConfig,
   parseDurationToMs,
@@ -105,6 +124,54 @@ import {
 
 This is the intended public API for composition. The CLI runtime files remain package bins rather than import-first modules.
 
+### Adapter Contract
+
+Custom transport integrations are expected to export either `createHarnessAdapter` or a default factory that matches `HarnessAdapterFactory`.
+
+```ts
+import type {
+  HarnessAdapterFactory,
+  SimulationEvent,
+} from "@causal-order/testing";
+
+export const createHarnessAdapter: HarnessAdapterFactory = async ({
+  nodeIds,
+  runDir,
+  log,
+}) => {
+  const eventHandlers = new Set<
+    (event: SimulationEvent, context: { peerId?: string; connectionId?: string }) => void
+  >();
+
+  return {
+    async start() {
+      log?.(`starting adapter for ${nodeIds.length} nodes in ${runDir}`);
+    },
+    async stop() {},
+    async send(event) {
+      for (const handler of eventHandlers) {
+        handler(event, {
+          peerId: event.nodeId,
+          connectionId: `${event.nodeId}-example`,
+        });
+      }
+    },
+    onEvent(handler) {
+      eventHandlers.add(handler);
+      return () => eventHandlers.delete(handler);
+    },
+    onPeerState() {
+      return () => {};
+    },
+    onError() {
+      return () => {};
+    },
+  };
+};
+```
+
+The adapter runtime accepts package specifiers, subpath exports, local file paths, and `file://` URLs through `--adapter`.
+
 ## For Maintainers
 
 This package is also the cleaned extraction of the repo harness originally used to validate the `causal-order` + `@causal-order/dedupe` runtime path, so it keeps repo-facing tooling and release scaffolding as well.
@@ -113,9 +180,12 @@ This package is also the cleaned extraction of the repo harness originally used 
 
 - `src/deployment-runtime.ts`: baseline multi-node runtime harness
 - `src/deployment-runtime-rejoin.ts`: rejoin-aware runtime harness
+- `src/adapter-runtime.ts`: transport-adapter runtime harness
+- `src/adapter-types.ts`: public adapter contract types
 - `src/deployment-common.ts`: config parsing, workload profiles, artifact helpers, simulation utilities
 - `src/deployment-collector.ts`: collector and ordering pipeline
 - `src/deployment-node*.ts`: node simulators
+- `src/smoke-loopback-adapter.ts`: loopback adapter used by smoke coverage
 - `src/summarize-run.ts`, `src/compare-runs.ts`, `src/duplicate-leak-summary.ts`, `src/latest-summary.ts`: artifact readers
 - `profiles/`: bundled workload profile JSON files
 
@@ -130,7 +200,7 @@ npm run ci
 npm run pack:check
 ```
 
-The smoke test is intentionally lightweight. It verifies the packaged CLI help output, runs one tiny runtime pass, and confirms the summary tools can read the produced artifact.
+The smoke test is intentionally lightweight. It verifies the packaged CLI help output, runs one tiny runtime pass, confirms the summary tools can read the produced artifact, and now also exercises the adapter runtime entrypoint with the bundled loopback adapter.
 
 ### First Manual npm Publish
 

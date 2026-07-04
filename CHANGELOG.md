@@ -2,6 +2,12 @@
 
 All notable changes to `@causal-order/testing` will be documented in this file.
 
+## 0.1.1
+
+- Added an adapter-driven runtime CLI so transport implementations can be exercised through the same deployment-style harness.
+- Exported shared adapter TypeScript interfaces for custom harness integrations.
+- Added a loopback adapter smoke path and packaged CLI wrapper coverage for the new adapter runtime entrypoint.
+
 ## 0.1.0
 
 - Extracted the deployment-style runtime harness into a standalone package.

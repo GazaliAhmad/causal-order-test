@@ -1,6 +1,6 @@
 {
   "name": "@causal-order/testing",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Deterministic deployment-style runtime harness and fault-injection toolkit for causal-order pipelines.",
   "author": "Gazali Ahmad",
   "license": "MIT",
@@ -28,7 +28,8 @@
     "causal-order-testing-summary": "bin/causal-order-testing-summary.js",
     "causal-order-testing-compare": "bin/causal-order-testing-compare.js",
     "causal-order-testing-duplicates": "bin/causal-order-testing-duplicates.js",
-    "causal-order-testing-latest": "bin/causal-order-testing-latest.js"
+    "causal-order-testing-latest": "bin/causal-order-testing-latest.js",
+    "causal-order-testing-adapter-runtime": "bin/causal-order-testing-adapter-runtime.js"
   },
   "files": [
     ".build/",
@@ -72,7 +73,8 @@
     "summary:latest": "npm run build && node .build/src/latest-summary.js",
     "summary:report": "npm run build && node .build/src/summarize-run.js",
     "summary:duplicates": "npm run build && node .build/src/duplicate-leak-summary.js",
-    "summary:compare": "npm run build && node .build/src/compare-runs.js"
+    "summary:compare": "npm run build && node .build/src/compare-runs.js",
+    "runtime:adapter": "npm run build && node .build/src/adapter-runtime.js"
   },
   "dependencies": {
     "@causal-order/dedupe": "^1.1.1",

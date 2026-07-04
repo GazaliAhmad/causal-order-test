@@ -32,6 +32,7 @@ async function main() {
     const helpTargets = [
       "deployment-runtime.js",
       "deployment-runtime-rejoin.js",
+      "adapter-runtime.js",
       "summarize-run.js",
       "compare-runs.js",
       "duplicate-leak-summary.js",
@@ -40,7 +41,7 @@ async function main() {
     for (const target of helpTargets) {
       const output = runNodeScript(target, ["--help"]);
       if (!output.toLowerCase().includes("usage")) {
-        throw new Error(`Expected help output from ${target} to include "usage".`);
+        throw new Error(`Expected help output from ${target} to include \"usage\".`);
       }
     }
 
@@ -59,31 +60,51 @@ async function main() {
       "expected-production-3way-mesh",
     ]);
 
+    runNodeScript("adapter-runtime.js", [
+      "--adapter",
+      resolve(buildDir, "smoke-loopback-adapter.js"),
+      "--duration",
+      "15s",
+      "--time-scale",
+      "10",
+      "--report-every",
+      "5s",
+      "--output-dir",
+      smokeRoot,
+      "--run-name",
+      "adapter-smoke",
+      "--profile",
+      "expected-production-3way-mesh",
+    ]);
+
     const runFolders = await readdir(smokeRoot, { withFileTypes: true });
-    const runDir = runFolders.find((entry) => entry.isDirectory());
-    if (!runDir) {
-      throw new Error("Smoke runtime did not produce a run directory.");
+    const adapterRun = runFolders
+      .filter((entry) => entry.isDirectory() && entry.name.includes("adapter-smoke"))
+      .map((entry) => resolve(smokeRoot, entry.name))
+      .sort()
+      .at(-1);
+    if (!adapterRun) {
+      throw new Error("Adapter smoke runtime did not produce a run directory.");
     }
 
-    const resolvedRunDir = resolve(smokeRoot, runDir.name);
-    const summaryPath = resolve(resolvedRunDir, "summary.json");
+    const summaryPath = resolve(adapterRun, "summary.json");
     const summary = JSON.parse(await readFile(summaryPath, "utf8"));
 
     if (!summary?.outcome?.status) {
-      throw new Error("Smoke runtime produced a summary without outcome.status.");
+      throw new Error("Adapter smoke runtime produced a summary without outcome.status.");
     }
 
-    const reportOutput = runNodeScript("summarize-run.js", [resolvedRunDir]);
+    const reportOutput = runNodeScript("summarize-run.js", [adapterRun]);
     if (!reportOutput.includes("Verdict:")) {
       throw new Error('Expected summarize-run output to include "Verdict:".');
     }
 
-    const leakOutput = runNodeScript("duplicate-leak-summary.js", [resolvedRunDir]);
+    const leakOutput = runNodeScript("duplicate-leak-summary.js", [adapterRun]);
     if (!leakOutput.includes("Run:")) {
       throw new Error('Expected duplicate-leak-summary output to include "Run:".');
     }
 
-    process.stdout.write(`Smoke test passed for ${resolvedRunDir}\n`);
+    process.stdout.write(`Smoke test passed for ${adapterRun}\n`);
   } finally {
     await rm(smokeRoot, { recursive: true, force: true });
   }
