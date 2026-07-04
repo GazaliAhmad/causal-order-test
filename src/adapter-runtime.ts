@@ -1,0 +1,1170 @@
+#!/usr/bin/env node
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import { createHlcClock, orderEventStream } from "causal-order";
+
+import { DedupeGateway } from "@causal-order/dedupe";
+import {
+  HELP_TEXT,
+  buildConfig,
+  buildRunArtifacts,
+  createSimulationClock,
+  formatDuration,
+  formatOperatorError,
+  randomBetween,
+  randomInt,
+  resolveConfiguredNodeRateShare,
+  sampleIntervalMs,
+  serializeConfig,
+  sleepForSimulatedGap,
+  type RuntimeArtifacts,
+  type RuntimeConfig,
+  type SimulationEvent,
+} from "./deployment-common.js";
+import type {
+  HarnessAdapter,
+  HarnessAdapterFactory,
+} from "./adapter-types.js";
+
+type JsonRecord = Record<string, any>;
+
+type RuntimeConfigWithArtifacts = RuntimeConfig & {
+  wallStartMs: number;
+  artifacts: RuntimeArtifacts;
+};
+
+type NodeStats = {
+  generated: number;
+  sent: number;
+  duplicatesInjected: number;
+  sameNodeDependencies: number;
+  crossNodeDependencies: number;
+  remoteHintsReceived: number;
+  maxPendingQueueDepth: number;
+  darkWindowsEntered: number;
+  reconnects: number;
+  connectionOpens: number;
+  jitterExtraDelaysApplied: number;
+  jitterSpikeDelaysApplied: number;
+};
+
+type NodeState = {
+  nodeId: string;
+  sequence: bigint;
+  hlc: ReturnType<typeof createHlcClock>;
+  recentLocal: RecentEvent[];
+  stats: NodeStats;
+  lastScheduledSendAtMs: bigint;
+};
+
+type RecentEvent = {
+  id: string;
+  nodeId: string;
+  clock: SimulationEvent["clock"];
+  traceId?: string | null;
+  entityId?: string | null;
+};
+
+type PendingTracker = {
+  current: number;
+};
+
+class AsyncQueue<T> {
+  #items: T[] = [];
+  #waiters: Array<(result: IteratorResult<T>) => void> = [];
+  #closed = false;
+
+  push(value: T): void {
+    if (this.#closed) {
+      throw new Error("Cannot push to a closed queue");
+    }
+
+    const waiter = this.#waiters.shift();
+    if (waiter) {
+      waiter({ value, done: false });
+      return;
+    }
+
+    this.#items.push(value);
+  }
+
+  close(): void {
+    if (this.#closed) {
+      return;
+    }
+
+    this.#closed = true;
+    while (this.#waiters.length > 0) {
+      const waiter = this.#waiters.shift();
+      waiter?.({ value: undefined as T, done: true });
+    }
+  }
+
+  [Symbol.asyncIterator](): AsyncQueue<T> {
+    return this;
+  }
+
+  next(): Promise<IteratorResult<T>> {
+    if (this.#items.length > 0) {
+      return Promise.resolve({
+        value: this.#items.shift() as T,
+        done: false,
+      });
+    }
+
+    if (this.#closed) {
+      return Promise.resolve({ value: undefined as T, done: true });
+    }
+
+    return new Promise((resolveNext) => {
+      this.#waiters.push(resolveNext);
+    });
+  }
+}
+
+async function main(): Promise<void> {
+  const maybeHarnessConfig = buildAdapterHarnessConfig(process.argv.slice(2));
+  if ("help" in maybeHarnessConfig) {
+    console.log(maybeHarnessConfig.text);
+    return;
+  }
+
+  const { adapterModule, runtimeConfig: baseConfig } = maybeHarnessConfig;
+  const wallStartMs = Date.now();
+  const artifacts = buildRunArtifacts(baseConfig, wallStartMs);
+  const runtimeConfig: RuntimeConfigWithArtifacts = {
+    ...baseConfig,
+    wallStartMs,
+    artifacts,
+  };
+  const clock = createSimulationClock(runtimeConfig);
+
+  mkdirSync(artifacts.runDir, { recursive: true });
+  mkdirSync(artifacts.nodesDir, { recursive: true });
+  writeFileSync(
+    artifacts.configPath,
+    `${JSON.stringify(
+      {
+        ...serializeConfig(runtimeConfig),
+        adapterModule,
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+
+  const log = (message: string) => {
+    process.stdout.write(`${new Date().toISOString()} ${message}\n`);
+  };
+
+  const adapterFactory = await loadAdapterFactory(adapterModule);
+  const adapter = await adapterFactory({
+    nodeIds: runtimeConfig.nodeIds,
+    runDir: runtimeConfig.artifacts.runDir,
+    log,
+  });
+
+  const eventQueue = new AsyncQueue<SimulationEvent>();
+  const dedupeGate = new DedupeGateway({
+    ...runtimeConfig.dedupeConfig,
+    nowProvider: () => clock.simulationNowMs(),
+  });
+  const summary = createSummary(runtimeConfig, adapterModule);
+  const nodeStates = new Map<string, NodeState>();
+  const recentGlobal: RecentEvent[] = [];
+  const completedNodes = new Set<string>();
+  const scheduledTimeouts = new Set<NodeJS.Timeout>();
+  const pendingTracker: PendingTracker = { current: 0 };
+
+  let heartbeatTimer: NodeJS.Timeout | null = null;
+  let stopRequested = false;
+
+  for (const nodeId of runtimeConfig.nodeIds) {
+    const state: NodeState = {
+      nodeId,
+      sequence: 0n,
+      hlc: createHlcClock({
+        nodeId,
+        now: clock.simulationNowMs,
+      }),
+      recentLocal: [],
+      stats: {
+        generated: 0,
+        sent: 0,
+        duplicatesInjected: 0,
+        sameNodeDependencies: 0,
+        crossNodeDependencies: 0,
+        remoteHintsReceived: 0,
+        maxPendingQueueDepth: 0,
+        darkWindowsEntered: 0,
+        reconnects: 0,
+        connectionOpens: 0,
+        jitterExtraDelaysApplied: 0,
+        jitterSpikeDelaysApplied: 0,
+      },
+      lastScheduledSendAtMs: 0n,
+    };
+    nodeStates.set(nodeId, state);
+    summary.transport.nodeStats[nodeId] = state.stats;
+  }
+
+  process.once("SIGINT", () => {
+    stopRequested = true;
+  });
+  process.once("SIGTERM", () => {
+    stopRequested = true;
+  });
+
+  adapter.onEvent((event) => {
+    const ingestedAt = clock.simulationNowMs();
+    summary.transport.receivedEvents += 1;
+    countInto(summary.transport.receivedByNode, event.nodeId);
+
+    const accepted = dedupeGate.filter({
+      ...event,
+      ingestedAt,
+    } as any);
+    if (!accepted) {
+      return;
+    }
+
+    eventQueue.push({
+      ...event,
+      ingestedAt,
+    });
+  });
+
+  adapter.onPeerState((state) => {
+    if (state.status === "connected") {
+      summary.transport.connectedNodes[state.peerId] = true;
+    }
+    if (state.status === "disconnected") {
+      summary.transport.disconnectedPeers[state.peerId] = true;
+    }
+    countInto(summary.transport.peerStatesByStatus, state.status);
+    appendLifecycleEvent(runtimeConfig, clock, "adapter_peer_state", {
+      peerId: state.peerId,
+      connectionId: state.connectionId ?? null,
+      status: state.status,
+      detail: state.detail ?? null,
+    });
+  });
+
+  adapter.onError((error) => {
+    summary.transport.errors += 1;
+    appendAnomalyRecord(runtimeConfig, summary, {
+      timestampIso: new Date().toISOString(),
+      type: "transport_error",
+      severity: "error",
+      eventId: null,
+      nodeId: error.peerId ?? null,
+      relatedEventIds: [],
+      message: error.detail,
+    });
+  });
+
+  const orderingPromise = (async () => {
+    for await (const batch of orderEventStream(eventQueue as any, {
+      batchSize: runtimeConfig.batchSize,
+      maxLateArrivalMs: runtimeConfig.maxLateArrivalMs,
+      lateArrivalPolicy: runtimeConfig.lateArrivalPolicy,
+      strict: runtimeConfig.strict,
+      allowUnknownOrder: runtimeConfig.allowUnknownOrder,
+      detectAnomalies: runtimeConfig.detectAnomalies,
+      tieBreaker: runtimeConfig.tieBreaker as any,
+    }) as AsyncIterable<JsonRecord>) {
+      summary.stream.batches += 1;
+      summary.stream.orderedEvents += batch.events.length;
+      summary.stream.anomalies += batch.anomalies.length;
+      summary.stream.lastWatermarkMs = batch.watermark.toString();
+
+      if (BigInt(summary.stream.maxWatermarkMs) < batch.watermark) {
+        summary.stream.maxWatermarkMs = batch.watermark.toString();
+      }
+
+      if (batch.correction) {
+        summary.stream.correctionBatches += 1;
+        pushLimited(
+          summary.samples.corrections,
+          {
+            triggerEventId: batch.correction.triggerEventId,
+            reason: batch.correction.reason,
+            scope: batch.correction.scope,
+            watermarkMs: batch.watermark.toString(),
+          },
+          runtimeConfig.sampleLimit,
+        );
+      }
+
+      if (batch.isFinal) {
+        summary.stream.finalBatches += 1;
+      }
+
+      for (const orderedEvent of batch.events) {
+        countInto(summary.stream.byOrderBasis, orderedEvent.orderBasis);
+        countInto(summary.stream.byConfidence, orderedEvent.confidence);
+      }
+
+      for (const anomaly of batch.anomalies) {
+        countInto(summary.stream.byAnomalyType, anomaly.type);
+        countInto(summary.stream.byAnomalySeverity, anomaly.severity);
+        if (anomaly.type === "late_arrival") {
+          summary.transport.persistedLateArrivals += 1;
+        }
+        appendAnomalyRecord(runtimeConfig, summary, {
+          timestampIso: new Date().toISOString(),
+          type: anomaly.type,
+          severity: anomaly.severity,
+          eventId: anomaly.event?.id ?? null,
+          nodeId: anomaly.event?.nodeId ?? null,
+          relatedEventIds:
+            anomaly.relatedEvents?.map((entry: JsonRecord) => entry.id) ?? [],
+          message: anomaly.message,
+        });
+      }
+    }
+  })();
+
+  log(
+    [
+      `starting adapter runtime in ${artifacts.runDir}`,
+      `adapter=${adapterModule}`,
+      `duration=${formatDuration(runtimeConfig.durationMs)}`,
+      `steady=${formatDuration(runtimeConfig.steadyForMs)}`,
+      `timeScale=${runtimeConfig.timeScale}x`,
+      `nodes=${runtimeConfig.nodeIds.length}`,
+      `profile=${runtimeConfig.workloadProfile.name}`,
+    ].join(" | "),
+  );
+  appendLifecycleEvent(runtimeConfig, clock, "adapter_runtime_started", {
+    adapterModule,
+  });
+
+  try {
+    await adapter.start();
+    heartbeatTimer = setInterval(() => {
+      appendHeartbeat(runtimeConfig, summary, clock, dedupeGate, completedNodes.size);
+    }, Math.max(250, Math.ceil(Number(runtimeConfig.reportEveryMs) / runtimeConfig.timeScale)));
+    appendHeartbeat(runtimeConfig, summary, clock, dedupeGate, completedNodes.size);
+
+    await Promise.all(
+      [...nodeStates.values()].map((nodeState) =>
+        runNodeLoop({
+          adapter,
+          clock,
+          runtimeConfig,
+          nodeState,
+          recentGlobal,
+          summary,
+          pendingTracker,
+          scheduledTimeouts,
+          shouldStop: () => stopRequested,
+        }).then(() => {
+          completedNodes.add(nodeState.nodeId);
+          appendLifecycleEvent(runtimeConfig, clock, "node_completed", {
+            nodeId: nodeState.nodeId,
+            stats: nodeState.stats,
+          });
+        }),
+      ),
+    );
+
+    await waitForDrain(
+      () => pendingTracker.current === 0,
+      Math.max(1000, Math.ceil(Number(runtimeConfig.maxTailDrainMs) / runtimeConfig.timeScale) + 1000),
+      "pending adapter deliveries to drain",
+    );
+
+    eventQueue.close();
+    await orderingPromise;
+    summary.outcome.status = stopRequested ? "interrupted" : "completed";
+  } catch (error) {
+    summary.outcome.status = "failed";
+    summary.outcome.failure = serializeError(error);
+    throw error;
+  } finally {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+    }
+
+    for (const timeout of scheduledTimeouts) {
+      clearTimeout(timeout);
+    }
+
+    eventQueue.close();
+    await Promise.allSettled([orderingPromise, adapter.stop()]);
+    summary.dedupe = dedupeGate.getStats();
+    finalizeSummary(summary, clock, runtimeConfig, stopRequested);
+    appendHeartbeat(runtimeConfig, summary, clock, dedupeGate, completedNodes.size, "final");
+    dedupeGate.destroy();
+    writeFileSync(
+      runtimeConfig.artifacts.summaryPath,
+      `${JSON.stringify(summary, null, 2)}\n`,
+      "utf8",
+    );
+    appendLifecycleEvent(runtimeConfig, clock, "adapter_runtime_finished", {
+      status: summary.outcome.status,
+    });
+    log(
+      [
+        `completed status=${summary.outcome.status}`,
+        `received=${summary.transport.receivedEvents}`,
+        `ordered=${summary.stream.orderedEvents}`,
+        `anomalies=${summary.stream.anomalies}`,
+        `summary=${runtimeConfig.artifacts.summaryPath}`,
+      ].join(" | "),
+    );
+  }
+}
+
+async function runNodeLoop({
+  adapter,
+  clock,
+  runtimeConfig,
+  nodeState,
+  recentGlobal,
+  summary,
+  pendingTracker,
+  scheduledTimeouts,
+  shouldStop,
+}: {
+  adapter: HarnessAdapter;
+  clock: ReturnType<typeof createSimulationClock>;
+  runtimeConfig: RuntimeConfigWithArtifacts;
+  nodeState: NodeState;
+  recentGlobal: RecentEvent[];
+  summary: JsonRecord;
+  pendingTracker: PendingTracker;
+  scheduledTimeouts: Set<NodeJS.Timeout>;
+  shouldStop: () => boolean;
+}): Promise<void> {
+  while (!shouldStop() && clock.simulationNowMs() < clock.simulatedEndMs) {
+    const phase = samplePhase(clock, runtimeConfig, clock.simulationNowMs());
+    const totalRate =
+      phase === "steady"
+        ? runtimeConfig.eventsPerSecond
+        : runtimeConfig.eventsPerSecond *
+          runtimeConfig.chaosMultiplier *
+          randomBetween(
+            runtimeConfig.workloadProfile.phaseRates.chaosJitterMin,
+            runtimeConfig.workloadProfile.phaseRates.chaosJitterMax,
+          );
+    const nodeRate = Math.max(
+      0.25,
+      totalRate *
+        resolveConfiguredNodeRateShare(
+          runtimeConfig.nodeIds,
+          runtimeConfig.workloadProfile.nodeWeights,
+          nodeState.nodeId,
+        ),
+    );
+
+    await sleepForSimulatedGap(sampleIntervalMs(nodeRate), runtimeConfig.timeScale);
+    const now = clock.simulationNowMs();
+    if (shouldStop() || now >= clock.simulatedEndMs) {
+      break;
+    }
+
+    const eventRecord = createEventRecord(nodeState, runtimeConfig, phase, now, recentGlobal);
+    summary.simulation.generated += 1;
+    rememberRecent(nodeState.recentLocal, eventRecord.recentEvent, 48);
+    rememberRecent(recentGlobal, eventRecord.recentEvent, 256);
+
+    const baseDelayMs = sampleDeliveryDelayMs(runtimeConfig, phase);
+    const maxAllowedDelayMs = (clock.simulatedEndMs - now) + runtimeConfig.maxTailDrainMs;
+    const firstSendAtMs = chooseSendTime(
+      nodeState,
+      phase,
+      now + (baseDelayMs > maxAllowedDelayMs ? maxAllowedDelayMs : baseDelayMs),
+      runtimeConfig,
+    );
+
+    scheduleSend({
+      adapter,
+      clock,
+      runtimeConfig,
+      event: eventRecord.event,
+      nodeState,
+      summary,
+      pendingTracker,
+      scheduledTimeouts,
+      sendAtMs: firstSendAtMs,
+      isDuplicate: false,
+    });
+
+    const duplicateChance =
+      phase === "steady"
+        ? runtimeConfig.workloadProfile.duplicates.steadyChance
+        : runtimeConfig.workloadProfile.duplicates.chaoticChance;
+    if (Math.random() < duplicateChance) {
+      const duplicateDelayMs = sampleDeliveryDelayMs(runtimeConfig, "chaotic") + 250n;
+      const duplicateSendAtMs = firstSendAtMs + duplicateDelayMs;
+      scheduleSend({
+        adapter,
+        clock,
+        runtimeConfig,
+        event: eventRecord.event,
+        nodeState,
+        summary,
+        pendingTracker,
+        scheduledTimeouts,
+        sendAtMs:
+          duplicateSendAtMs > clock.simulatedEndMs + runtimeConfig.maxTailDrainMs
+            ? clock.simulatedEndMs + runtimeConfig.maxTailDrainMs
+            : duplicateSendAtMs,
+        isDuplicate: true,
+      });
+    }
+  }
+}
+
+function scheduleSend({
+  adapter,
+  clock,
+  runtimeConfig,
+  event,
+  nodeState,
+  summary,
+  pendingTracker,
+  scheduledTimeouts,
+  sendAtMs,
+  isDuplicate,
+}: {
+  adapter: HarnessAdapter;
+  clock: ReturnType<typeof createSimulationClock>;
+  runtimeConfig: RuntimeConfigWithArtifacts;
+  event: SimulationEvent;
+  nodeState: NodeState;
+  summary: JsonRecord;
+  pendingTracker: PendingTracker;
+  scheduledTimeouts: Set<NodeJS.Timeout>;
+  sendAtMs: bigint;
+  isDuplicate: boolean;
+}): void {
+  pendingTracker.current += 1;
+  nodeState.stats.maxPendingQueueDepth = Math.max(
+    nodeState.stats.maxPendingQueueDepth,
+    pendingTracker.current,
+  );
+  summary.simulation.maxPendingQueueDepth = Math.max(
+    summary.simulation.maxPendingQueueDepth,
+    pendingTracker.current,
+  );
+  summary.simulation.maxQueueDepth = Math.max(
+    summary.simulation.maxQueueDepth,
+    pendingTracker.current,
+  );
+
+  const gapMs = sendAtMs > clock.simulationNowMs() ? sendAtMs - clock.simulationNowMs() : 0n;
+  const wallDelayMs = Math.max(0, Math.ceil(Number(gapMs) / runtimeConfig.timeScale));
+  const timeout = setTimeout(() => {
+    scheduledTimeouts.delete(timeout);
+    void (async () => {
+      try {
+        await adapter.send(event);
+        nodeState.stats.sent += 1;
+        summary.simulation.sent += 1;
+        if (isDuplicate) {
+          nodeState.stats.duplicatesInjected += 1;
+          summary.simulation.duplicatesInjected += 1;
+        }
+      } catch (error) {
+        summary.transport.errors += 1;
+        appendAnomalyRecord(runtimeConfig, summary, {
+          timestampIso: new Date().toISOString(),
+          type: "adapter_send_error",
+          severity: "error",
+          eventId: event.id,
+          nodeId: event.nodeId,
+          relatedEventIds: [],
+          message: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        pendingTracker.current = Math.max(0, pendingTracker.current - 1);
+      }
+    })();
+  }, wallDelayMs);
+
+  scheduledTimeouts.add(timeout);
+}
+
+function createEventRecord(
+  nodeState: NodeState,
+  runtimeConfig: RuntimeConfigWithArtifacts,
+  phase: "steady" | "chaotic",
+  now: bigint,
+  recentGlobal: RecentEvent[],
+): { event: SimulationEvent; recentEvent: RecentEvent } {
+  const dependency = chooseDependency(runtimeConfig, phase, nodeState, recentGlobal);
+  const traceId =
+    dependency?.traceId ??
+    `${nodeState.nodeId}-trace-${String(nodeState.stats.generated + 1).padStart(8, "0")}`;
+  const entityId =
+    dependency?.entityId ??
+    `${nodeState.nodeId}-entity-${String(nodeState.stats.generated + 1).padStart(8, "0")}`;
+
+  let clockValue;
+  if (dependency?.isCrossNode) {
+    clockValue = nodeState.hlc.receive(dependency.event.clock as any);
+    nodeState.stats.crossNodeDependencies += 1;
+  } else {
+    clockValue = nodeState.hlc.now();
+    if (dependency?.event) {
+      nodeState.stats.sameNodeDependencies += 1;
+    }
+  }
+
+  nodeState.sequence += 1n;
+  nodeState.stats.generated += 1;
+  const id = `${nodeState.nodeId}-${nodeState.sequence.toString().padStart(12, "0")}`;
+  const relation = dependency?.relation ?? null;
+
+  const event: SimulationEvent = {
+    id,
+    nodeId: nodeState.nodeId,
+    clock: clockValue as SimulationEvent["clock"],
+    sequence: nodeState.sequence,
+    traceId,
+    payload: {
+      phase,
+      service: nodeState.nodeId,
+      entityId,
+      traceId,
+      sentAtMs: now.toString(),
+      operation: chooseOperation(phase, dependency),
+      dependencyKind: relation,
+    },
+  };
+
+  if (relation === "parent") {
+    event.parentEventId = dependency?.event.id;
+  }
+  if (relation === "dependency" && dependency?.event.id) {
+    event.dependencyEventIds = [dependency.event.id];
+  }
+
+  return {
+    event,
+    recentEvent: {
+      id,
+      nodeId: nodeState.nodeId,
+      clock: event.clock,
+      traceId,
+      entityId,
+    },
+  };
+}
+
+function chooseDependency(
+  runtimeConfig: RuntimeConfigWithArtifacts,
+  phase: "steady" | "chaotic",
+  nodeState: NodeState,
+  recentGlobal: RecentEvent[],
+):
+  | {
+      event: RecentEvent;
+      isCrossNode: boolean;
+      relation: "parent" | "dependency";
+      traceId?: string | null;
+      entityId?: string | null;
+    }
+  | null {
+  const sameNodeChance =
+    phase === "steady"
+      ? runtimeConfig.workloadProfile.dependencies.steadySameNodeChance
+      : runtimeConfig.workloadProfile.dependencies.chaoticSameNodeChance;
+  const crossNodeChance =
+    phase === "steady"
+      ? runtimeConfig.workloadProfile.dependencies.steadyCrossNodeChance
+      : runtimeConfig.workloadProfile.dependencies.chaoticCrossNodeChance;
+  const roll = Math.random();
+
+  if (roll < crossNodeChance) {
+    const remoteCandidates = recentGlobal.filter((entry) => entry.nodeId !== nodeState.nodeId);
+    if (remoteCandidates.length > 0) {
+      const event = chooseFrom(remoteCandidates);
+      return {
+        event,
+        isCrossNode: true,
+        relation:
+          Math.random() < runtimeConfig.workloadProfile.dependencies.crossNodeParentChance
+            ? "parent"
+            : "dependency",
+        traceId: event.traceId ?? null,
+        entityId: event.entityId ?? null,
+      };
+    }
+  }
+
+  if (roll < crossNodeChance + sameNodeChance && nodeState.recentLocal.length > 0) {
+    const event = chooseFrom(nodeState.recentLocal);
+    return {
+      event,
+      isCrossNode: false,
+      relation:
+        Math.random() < runtimeConfig.workloadProfile.dependencies.sameNodeParentChance
+          ? "parent"
+          : "dependency",
+      traceId: event.traceId ?? null,
+      entityId: event.entityId ?? null,
+    };
+  }
+
+  return null;
+}
+
+function chooseOperation(
+  phase: "steady" | "chaotic",
+  dependency:
+    | {
+        event: RecentEvent;
+        isCrossNode: boolean;
+      }
+    | null,
+): string {
+  if (dependency?.isCrossNode) {
+    return chooseFrom([
+      "replica.applied",
+      "projection.updated",
+      "payment.confirmed",
+      "inventory.reserved",
+      "workflow.forwarded",
+    ]);
+  }
+
+  if (phase === "steady") {
+    return chooseFrom([
+      "ingress.accepted",
+      "order.created",
+      "state.persisted",
+      "workflow.advanced",
+    ]);
+  }
+
+  return chooseFrom([
+    "retry.dispatched",
+    "reconciliation.applied",
+    "projection.rebuilt",
+    "workflow.recovered",
+  ]);
+}
+
+function samplePhase(
+  clock: ReturnType<typeof createSimulationClock>,
+  runtimeConfig: RuntimeConfigWithArtifacts,
+  now: bigint,
+): "steady" | "chaotic" {
+  return now - clock.simulatedStartMs < runtimeConfig.steadyForMs ? "steady" : "chaotic";
+}
+
+function sampleDeliveryDelayMs(
+  runtimeConfig: RuntimeConfigWithArtifacts,
+  phase: "steady" | "chaotic",
+): bigint {
+  if (phase === "steady") {
+    let delayMs = BigInt(
+      randomInt(
+        runtimeConfig.workloadProfile.delays.steady.baseMinMs,
+        runtimeConfig.workloadProfile.delays.steady.baseMaxMs,
+      ),
+    );
+    if (Math.random() < runtimeConfig.workloadProfile.delays.steady.spikeChance) {
+      delayMs += BigInt(
+        randomInt(
+          runtimeConfig.workloadProfile.delays.steady.spikeMinMs,
+          runtimeConfig.workloadProfile.delays.steady.spikeMaxMs,
+        ),
+      );
+    }
+    return delayMs;
+  }
+
+  let delayMs = BigInt(
+    randomInt(
+      runtimeConfig.workloadProfile.delays.chaotic.baseMinMs,
+      runtimeConfig.workloadProfile.delays.chaotic.baseMaxMs,
+    ),
+  );
+  if (Math.random() < runtimeConfig.workloadProfile.delays.chaotic.slowSpikeChance) {
+    delayMs += BigInt(
+      randomInt(
+        runtimeConfig.workloadProfile.delays.chaotic.slowSpikeMinMs,
+        runtimeConfig.workloadProfile.delays.chaotic.slowSpikeMaxMs,
+      ),
+    );
+  }
+  if (Math.random() < runtimeConfig.workloadProfile.delays.chaotic.lateSpikeChance) {
+    delayMs += BigInt(
+      randomInt(
+        runtimeConfig.workloadProfile.delays.chaotic.lateSpikeMinMs,
+        runtimeConfig.workloadProfile.delays.chaotic.lateSpikeMaxMs,
+      ),
+    );
+  }
+  if (Math.random() < runtimeConfig.workloadProfile.delays.chaotic.extremeSpikeChance) {
+    delayMs += BigInt(
+      randomInt(
+        runtimeConfig.workloadProfile.delays.chaotic.extremeSpikeMinMs,
+        runtimeConfig.workloadProfile.delays.chaotic.extremeSpikeMaxMs,
+      ),
+    );
+  }
+  return delayMs;
+}
+
+function chooseSendTime(
+  nodeState: NodeState,
+  phase: "steady" | "chaotic",
+  candidateSendAtMs: bigint,
+  runtimeConfig: RuntimeConfigWithArtifacts,
+): bigint {
+  const preserveOrderChance =
+    phase === "steady"
+      ? runtimeConfig.workloadProfile.ordering.steadyPreserveOrderChance
+      : runtimeConfig.workloadProfile.ordering.chaoticPreserveOrderChance;
+
+  if (Math.random() >= preserveOrderChance) {
+    if (candidateSendAtMs > nodeState.lastScheduledSendAtMs) {
+      nodeState.lastScheduledSendAtMs = candidateSendAtMs;
+    }
+    return candidateSendAtMs;
+  }
+
+  const earliestSendAtMs =
+    nodeState.lastScheduledSendAtMs > 0n
+      ? nodeState.lastScheduledSendAtMs + BigInt(randomInt(1, 12))
+      : candidateSendAtMs;
+  const sendAtMs = candidateSendAtMs > earliestSendAtMs ? candidateSendAtMs : earliestSendAtMs;
+  nodeState.lastScheduledSendAtMs = sendAtMs;
+  return sendAtMs;
+}
+
+function rememberRecent<T>(bucket: T[], value: T, limit: number): void {
+  bucket.unshift(value);
+  if (bucket.length > limit) {
+    bucket.length = limit;
+  }
+}
+
+function chooseFrom<T>(items: T[]): T {
+  return items[Math.floor(Math.random() * items.length)];
+}
+
+function buildAdapterHarnessConfig(argv: string[]):
+  | { help: true; text: string }
+  | { adapterModule: string; runtimeConfig: RuntimeConfig } {
+  const stripped: string[] = [];
+  let adapterModule: string | null = null;
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (token === "--adapter") {
+      adapterModule = argv[index + 1] ?? null;
+      index += 1;
+      continue;
+    }
+    if (token.startsWith("--adapter=")) {
+      adapterModule = token.slice("--adapter=".length);
+      continue;
+    }
+    stripped.push(token);
+  }
+
+  const maybeConfig = buildConfig(stripped);
+  if ("help" in maybeConfig) {
+    return {
+      help: true,
+      text: [
+        "Usage:",
+        "  causal-order-testing-adapter-runtime --adapter <specifier> [options]",
+        "",
+        "Adapter:",
+        "  --adapter <specifier>      Package name, subpath, or file path that exports a harness adapter factory",
+        "",
+        HELP_TEXT,
+      ].join("\n"),
+    };
+  }
+
+  if (!adapterModule || adapterModule.trim().length === 0) {
+    throw new Error("Missing required --adapter <specifier>");
+  }
+
+  return {
+    adapterModule,
+    runtimeConfig: maybeConfig,
+  };
+}
+
+async function loadAdapterFactory(specifier: string): Promise<HarnessAdapterFactory> {
+  const isPathLike =
+    specifier.startsWith(".") ||
+    specifier.startsWith("/") ||
+    /^[A-Za-z]:[\\/]/.test(specifier) ||
+    specifier.startsWith("file://");
+  const ref = specifier.startsWith("file://")
+    ? specifier
+    : isPathLike
+      ? pathToFileURL(resolve(process.cwd(), specifier)).href
+      : specifier;
+  const mod = (await import(ref)) as Record<string, unknown>;
+  const factory = mod.createHarnessAdapter ?? mod.default;
+  if (typeof factory !== "function") {
+    throw new Error(
+      `Adapter module ${specifier} must export createHarnessAdapter() or a default factory`,
+    );
+  }
+  return factory as HarnessAdapterFactory;
+}
+
+function createSummary(
+  config: RuntimeConfigWithArtifacts,
+  adapterModule: string,
+): JsonRecord {
+  return {
+    outcome: {
+      status: "running",
+      failure: null,
+    },
+    artifacts: {
+      runDir: config.artifacts.runDir,
+      summaryPath: config.artifacts.summaryPath,
+      heartbeatPath: config.artifacts.heartbeatPath,
+      anomalyPath: config.artifacts.anomalyPath,
+      duplicateLeakPath: config.artifacts.duplicateLeakPath,
+      lifecyclePath: config.artifacts.lifecyclePath,
+      configPath: config.artifacts.configPath,
+    },
+    config: {
+      durationMs: config.durationMs.toString(),
+      steadyForMs: config.steadyForMs.toString(),
+      eventsPerSecond: config.eventsPerSecond,
+      chaosMultiplier: config.chaosMultiplier,
+      batchSize: config.batchSize,
+      maxLateArrivalMs: config.maxLateArrivalMs.toString(),
+      maxTailDrainMs: config.maxTailDrainMs.toString(),
+      lateArrivalPolicy: config.lateArrivalPolicy,
+      reportEveryMs: config.reportEveryMs.toString(),
+      timeScale: config.timeScale,
+      outputDir: config.outputDir,
+      runName: config.runName,
+      strict: config.strict,
+      allowUnknownOrder: config.allowUnknownOrder,
+      detectAnomalies: config.detectAnomalies,
+      tieBreaker: config.tieBreaker,
+      nodeIds: config.nodeIds,
+      model: "transport_adapter",
+      adapterModule,
+      profileName: config.workloadProfile?.name ?? "unknown",
+      profileDescription: config.workloadProfile?.description ?? "",
+      profileSource: config.profileSource ?? null,
+    },
+    timing: {
+      startedAtIso: new Date(config.wallStartMs).toISOString(),
+      finishedAtIso: null,
+      wallElapsedMs: null,
+      simulatedElapsedMs: null,
+      interrupted: false,
+    },
+    transport: {
+      receivedEvents: 0,
+      receivedByNode: {} as Record<string, number>,
+      connectedNodes: {} as Record<string, boolean>,
+      disconnectedPeers: {} as Record<string, boolean>,
+      peerHintsBroadcast: 0,
+      nodeStats: {} as Record<string, JsonRecord>,
+      persistedLateArrivals: 0,
+      faultEventsByType: {} as Record<string, number>,
+      peerStatesByStatus: {} as Record<string, number>,
+      errors: 0,
+    },
+    stream: {
+      batches: 0,
+      correctionBatches: 0,
+      finalBatches: 0,
+      orderedEvents: 0,
+      anomalies: 0,
+      maxWatermarkMs: "0",
+      lastWatermarkMs: "0",
+      byAnomalyType: {} as Record<string, number>,
+      byAnomalySeverity: {} as Record<string, number>,
+      byOrderBasis: {} as Record<string, number>,
+      byConfidence: {} as Record<string, number>,
+    },
+    dedupe: {},
+    simulation: {
+      generated: 0,
+      delivered: 0,
+      sent: 0,
+      duplicatesInjected: 0,
+      sameNodeDependencies: 0,
+      crossNodeDependencies: 0,
+      remoteHintsReceived: 0,
+      maxPendingQueueDepth: 0,
+      maxQueueDepth: 0,
+      darkWindowsEntered: 0,
+      reconnects: 0,
+      connectionOpens: 0,
+      jitterExtraDelaysApplied: 0,
+      jitterSpikeDelaysApplied: 0,
+    },
+    samples: {
+      anomalies: [] as JsonRecord[],
+      corrections: [] as JsonRecord[],
+    },
+  };
+}
+
+function finalizeSummary(
+  summary: JsonRecord,
+  clock: ReturnType<typeof createSimulationClock>,
+  config: RuntimeConfigWithArtifacts,
+  interrupted: boolean,
+): void {
+  const nodeStats = Object.values(summary.transport.nodeStats);
+  summary.simulation.delivered = summary.transport.receivedEvents;
+  summary.simulation.sameNodeDependencies = sumBy(nodeStats, "sameNodeDependencies");
+  summary.simulation.crossNodeDependencies = sumBy(nodeStats, "crossNodeDependencies");
+  summary.simulation.remoteHintsReceived = sumBy(nodeStats, "remoteHintsReceived");
+  summary.simulation.darkWindowsEntered = sumBy(nodeStats, "darkWindowsEntered");
+  summary.simulation.reconnects = sumBy(nodeStats, "reconnects");
+  summary.simulation.connectionOpens = sumBy(nodeStats, "connectionOpens");
+  summary.simulation.jitterExtraDelaysApplied = sumBy(nodeStats, "jitterExtraDelaysApplied");
+  summary.simulation.jitterSpikeDelaysApplied = sumBy(nodeStats, "jitterSpikeDelaysApplied");
+  summary.timing.finishedAtIso = new Date().toISOString();
+  summary.timing.wallElapsedMs = Date.now() - config.wallStartMs;
+  summary.timing.simulatedElapsedMs = (
+    clock.simulationNowMs() - clock.simulatedStartMs
+  ).toString();
+  summary.timing.interrupted = interrupted;
+}
+
+function appendHeartbeat(
+  config: RuntimeConfigWithArtifacts,
+  summary: JsonRecord,
+  clock: ReturnType<typeof createSimulationClock>,
+  dedupeGate: DedupeGateway,
+  completedNodes: number,
+  kind = "progress",
+): void {
+  const memory = process.memoryUsage();
+  appendFileSync(
+    config.artifacts.heartbeatPath,
+    `${JSON.stringify({
+      timestampIso: new Date().toISOString(),
+      kind,
+      status: summary.outcome.status,
+      wallElapsedMs: Date.now() - config.wallStartMs,
+      simulatedElapsedMs: (clock.simulationNowMs() - clock.simulatedStartMs).toString(),
+      received: summary.transport.receivedEvents,
+      ordered: summary.stream.orderedEvents,
+      anomalies: summary.stream.anomalies,
+      lateAnomalies: summary.stream.byAnomalyType.late_arrival ?? 0,
+      connectedNodes: Object.keys(summary.transport.connectedNodes).length,
+      completedNodes,
+      dedupe: dedupeGate.getStats(),
+      rssBytes: memory.rss,
+      heapUsedBytes: memory.heapUsed,
+      heapTotalBytes: memory.heapTotal,
+    })}\n`,
+    "utf8",
+  );
+}
+
+function appendLifecycleEvent(
+  config: RuntimeConfigWithArtifacts,
+  clock: ReturnType<typeof createSimulationClock>,
+  event: string,
+  details: JsonRecord = {},
+): void {
+  appendFileSync(
+    config.artifacts.lifecyclePath,
+    `${JSON.stringify({
+      timestampIso: new Date().toISOString(),
+      event,
+      wallElapsedMs: Date.now() - config.wallStartMs,
+      simulatedElapsedMs: (clock.simulationNowMs() - clock.simulatedStartMs).toString(),
+      ...details,
+    })}\n`,
+    "utf8",
+  );
+}
+
+function appendAnomalyRecord(
+  config: RuntimeConfigWithArtifacts,
+  summary: JsonRecord,
+  record: JsonRecord,
+): void {
+  if (
+    record.type === "late_arrival" &&
+    summary.transport.persistedLateArrivals > config.maxLateArrivalSamples
+  ) {
+    return;
+  }
+
+  appendFileSync(config.artifacts.anomalyPath, `${JSON.stringify(record)}\n`, "utf8");
+  pushLimited(
+    summary.samples.anomalies,
+    {
+      type: record.type,
+      severity: record.severity,
+      eventId: record.eventId,
+      relatedEventIds: record.relatedEventIds ?? [],
+      message: record.message,
+    },
+    config.sampleLimit,
+  );
+}
+
+function serializeError(error: unknown): JsonRecord {
+  if (error instanceof Error) {
+    return {
+      name: error.name,
+      message: error.message,
+      stack: error.stack ?? null,
+    };
+  }
+  return {
+    name: "Error",
+    message: String(error),
+    stack: null,
+  };
+}
+
+function countInto(bucket: Record<string, number>, key: string): void {
+  bucket[key] = (bucket[key] ?? 0) + 1;
+}
+
+function pushLimited(bucket: JsonRecord[], value: JsonRecord, limit: number): void {
+  if (bucket.length < limit) {
+    bucket.push(value);
+  }
+}
+
+function sumBy(values: JsonRecord[], key: string): number {
+  return values.reduce((total, entry) => total + Number(entry?.[key] ?? 0), 0);
+}
+
+async function waitForDrain(
+  predicate: () => boolean,
+  timeoutMs: number,
+  label: string,
+): Promise<void> {
+  const startedAt = Date.now();
+  while (!predicate()) {
+    if (Date.now() - startedAt > timeoutMs) {
+      throw new Error(`Timed out waiting for ${label}`);
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
+  }
+}
+
+main().catch((error) => {
+  console.error(formatOperatorError(error));
+  process.exitCode = 1;
+});
+
+
