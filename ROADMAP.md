@@ -1,5 +1,13 @@
 # Roadmap
 
+## Current Baseline
+
+- `0.2.1` is the current publish baseline.
+- Adapter-run summaries and run comparisons are now dedupe-aware when the runtime records accepted and dropped counters.
+- The published `@causal-order/testing` flow is now aligned with the published `@causal-order/transport/testing` consumer path.
+- A new `transport-sanity-mesh` profile now provides a low-noise baseline for transport verification before heavier stress runs.
+- The next iteration should build on that clearer reporting baseline instead of treating expected dedupe drops as duplicate leakage.
+
 ## Next Iteration: Stricter Memory Model
 
 ### Goal
@@ -10,7 +18,7 @@ Make `@causal-order/testing` a thinner harness so it contributes less memory ove
 
 ### Why This Iteration
 
-The current `0.2.0` shape is much cleaner than earlier versions:
+The current `0.2.1` shape is much cleaner than earlier versions:
 
 - transport is adapter-driven
 - dedupe and ordering now sit behind a pipeline-provider boundary
@@ -26,6 +34,12 @@ But the harness still owns meaningful runtime state and coordination logic durin
 - default-provider orchestration in harness-controlled processes
 
 The next iteration should reduce that live-run footprint and make the stack under test more independent.
+
+It should also preserve the newer reporting discipline:
+
+- adapter-run verdicts should track the real accepted, dropped, and ordered counters
+- summary heuristics should stay aligned with the runtime pipeline semantics
+- future reporting changes should be validated against real installed-package runs, not only synthetic smoke output
 
 ## Design Direction
 
@@ -90,6 +104,7 @@ Candidate changes:
 - store simpler runtime event logs during execution
 - move heavier anomaly reconstruction or comparison logic into summary/report commands
 - add explicit “capture now, analyze later” framing in code and docs
+- keep report heuristics grounded in pipeline counters so post-run analysis does not drift away from runtime truth
 
 Acceptance criteria:
 
@@ -192,12 +207,23 @@ Outcome:
 
 - stricter memory model becomes something we verify, not just something we intend
 
+### Milestone 5: Reporting Confidence
+
+- keep summary and comparison heuristics aligned with accepted, dropped, and ordered counters
+- add regression checks for report correctness on adapter runs with duplicate injection
+- verify report output against real consumer-path runs before release
+
+Outcome:
+
+- maintainers can trust that a `PASS`, `PASS WITH STRESS`, or duplicate-leak report reflects the actual pipeline counters
+
 ## Non-Goals For This Iteration
 
 - redesigning the public package purpose
 - removing the current adapter or pipeline-provider model
 - chasing perfect zero-overhead instrumentation
 - over-optimizing before real installed-package testing feedback arrives
+- reintroducing report heuristics that treat expected dedupe suppression as leakage
 
 ## Release Intent
 
@@ -210,3 +236,4 @@ Success means:
 - the public stack model stays consistent
 - the harness contributes less meaningful runtime memory overhead
 - maintainers gain clearer confidence about what memory belongs to the harness versus the stack under test
+- report output stays aligned with the actual counters emitted by the runtime

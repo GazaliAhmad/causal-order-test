@@ -133,6 +133,9 @@ function buildReport(
   const delivered = Number(
     simulation.delivered ?? transport.receivedEvents ?? simulation.sent ?? 0,
   );
+  const accepted = Number(dedupe.acceptedEvents ?? 0);
+  const dropped = Number(dedupe.droppedDuplicates ?? 0);
+  const duplicatesInjected = Number(simulation.duplicatesInjected ?? 0);
   const ordered = Number(stream.orderedEvents ?? 0);
   const anomalies = Number(stream.anomalies ?? 0);
   const late = Number(stream.byAnomalyType?.late_arrival ?? 0);
@@ -166,6 +169,7 @@ function buildReport(
     generated,
     maxQueue,
     delivered,
+    accepted,
     ordered,
     dedupeWindow,
   });
@@ -211,15 +215,15 @@ function buildReport(
       dedupeWindow,
       generated,
       delivered,
-      duplicatesInjected: Number(simulation.duplicatesInjected ?? 0),
+      duplicatesInjected,
       peakDedupeCacheSize,
     })) {
       lines.push(`  - ${line}`);
     }
 
     const dedupeParts = [
-      `accepted=${Number(dedupe.acceptedEvents ?? 0)}`,
-      `dropped=${Number(dedupe.droppedDuplicates ?? 0)}`,
+      `accepted=${accepted}`,
+      `dropped=${dropped}`,
       `cache=${Number(dedupe.currentCacheSize ?? 0)}`,
       `window=${Number(dedupe.activeWindowSeconds ?? 0)}s`,
     ];
@@ -366,9 +370,9 @@ function buildDedupeValidationLines(input: {
     lines.push("dedupe traffic: suspicious (generated load was present, but no events were accepted)");
   } else if (accepted === 0) {
     lines.push("dedupe traffic: suspicious (no accepted events were recorded)");
-  } else if (input.delivered > 0 && accepted !== input.delivered) {
+  } else if (input.delivered > 0 && accepted + dropped !== input.delivered) {
     lines.push(
-      `dedupe traffic: suspicious (accepted ${accepted} diverged from delivered ${input.delivered})`,
+      `dedupe traffic: suspicious (accepted ${accepted} plus dropped ${dropped} diverged from delivered ${input.delivered})`,
     );
   } else {
     lines.push(`dedupe traffic: ok (accepted ${accepted} events)`);
@@ -417,6 +421,7 @@ function assessRun(input: {
   generated: number;
   maxQueue: number;
   delivered: number;
+  accepted: number;
   ordered: number;
   dedupeWindow: {
     activeWindowSeconds: number | null;
@@ -466,8 +471,10 @@ function assessRun(input: {
     }
   }
 
-  if (input.ordered < input.delivered) {
-    reasons.push("ordered count ended below delivered count");
+  const orderingInputCount = input.accepted > 0 ? input.accepted : input.delivered;
+  if (input.ordered < orderingInputCount) {
+    const source = input.accepted > 0 ? "accepted" : "delivered";
+    reasons.push(`ordered count ended below ${source} count`);
   }
 
   if (input.status === "interrupted") {

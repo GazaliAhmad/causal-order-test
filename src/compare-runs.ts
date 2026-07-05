@@ -152,7 +152,17 @@ async function loadRunMetrics(summaryPath: string): Promise<RunMetrics> {
   const warnings = Number(stream.byAnomalySeverity?.warning ?? 0);
   const errors = Number(stream.byAnomalySeverity?.error ?? 0);
   const duplicatesInjected = Number(simulation.duplicatesInjected ?? 0);
-  const duplicateLeakage = Math.max(delivered - generated, 0);
+  const acceptedEvents = Number(dedupe.acceptedEvents ?? 0);
+  const droppedDuplicates = Number(dedupe.droppedDuplicates ?? 0);
+  const unsuppressedDuplicates =
+    duplicatesInjected > 0
+      ? Math.max(duplicatesInjected - droppedDuplicates, 0)
+      : 0;
+  const unexplainedDeliveryGap =
+    acceptedEvents > 0
+      ? Math.max(delivered - acceptedEvents - droppedDuplicates, 0)
+      : Math.max(delivered - generated, 0);
+  const duplicateLeakage = Math.max(unsuppressedDuplicates, unexplainedDeliveryGap);
   const duplicateLeakageRatio =
     duplicatesInjected > 0 ? duplicateLeakage / duplicatesInjected : null;
   const maxQueue = Number(
@@ -183,6 +193,7 @@ async function loadRunMetrics(summaryPath: string): Promise<RunMetrics> {
     generated,
     maxQueue,
     delivered,
+    accepted: acceptedEvents,
     ordered,
     dedupeWindow,
   });
@@ -216,8 +227,8 @@ async function loadRunMetrics(summaryPath: string): Promise<RunMetrics> {
     configuredMaxSeconds: dedupeWindow.configuredMaxSeconds,
     violatesConfiguredFloor: dedupeWindow.violatesConfiguredFloor,
     hasDedupeTelemetry: Object.keys(dedupe).length > 0,
-    acceptedEvents: Number(dedupe.acceptedEvents ?? 0),
-    droppedDuplicates: Number(dedupe.droppedDuplicates ?? 0),
+    acceptedEvents,
+    droppedDuplicates,
     currentCacheSize: Number(dedupe.currentCacheSize ?? 0),
     peakDedupeCacheSize,
   };
@@ -426,6 +437,7 @@ function assessRun(input: {
   generated: number;
   maxQueue: number;
   delivered: number;
+  accepted: number;
   ordered: number;
   dedupeWindow: {
     activeWindowSeconds: number | null;
@@ -467,8 +479,10 @@ function assessRun(input: {
     }
   }
 
-  if (input.ordered < input.delivered) {
-    reasons.push("ordered count ended below delivered count");
+  const orderingInputCount = input.accepted > 0 ? input.accepted : input.delivered;
+  if (input.ordered < orderingInputCount) {
+    const source = input.accepted > 0 ? "accepted" : "delivered";
+    reasons.push(`ordered count ended below ${source} count`);
   }
 
   if (input.status === "interrupted") {
@@ -614,8 +628,10 @@ function describeCorrectness(run: RunMetrics): string {
   if (run.errors > 0) {
     return `degraded (${run.errors} error anomalies)`;
   }
-  if (run.ordered < run.delivered) {
-    return "degraded (ordered below delivered)";
+  const orderingInputCount = run.acceptedEvents > 0 ? run.acceptedEvents : run.delivered;
+  if (run.ordered < orderingInputCount) {
+    const source = run.acceptedEvents > 0 ? "accepted" : "delivered";
+    return `degraded (ordered below ${source})`;
   }
   if (run.duplicateLeakage === 0) {
     return "strong (no leaked duplicates observed)";
