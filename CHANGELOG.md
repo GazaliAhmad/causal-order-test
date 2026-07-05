@@ -2,6 +2,15 @@
 
 All notable changes to `@causal-order/testing` will be documented in this file.
 
+## 0.2.1
+
+- Updated the adapter-run summary logic so dedupe traffic is judged against `accepted + dropped == delivered` when dedupe telemetry is available.
+- Updated the adapter-run summary verdict to compare final ordered output against accepted events instead of raw delivered traffic when dedupe telemetry is available.
+- Updated run comparison logic so duplicate leakage is computed from unsuppressed duplicates and unexplained delivery gaps instead of raw `delivered - generated`.
+- Verified the reporting fix against real `@causal-order/transport/testing` adapter runs, including the published consumer path.
+- Clarified the README around the latest `@causal-order/transport/testing` entrypoint and the intended interpretation order for adapter-run summaries.
+- Added a `transport-sanity-mesh` profile for low-noise transport validation runs with no intentional duplicate injection or sequence reordering.
+
 ## 0.2.0
 
 - Added a pluggable pipeline provider boundary so `causal-order` and `@causal-order/dedupe` can be supplied through harness adapters instead of being hard-wired into the harness core.

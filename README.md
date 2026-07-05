@@ -31,6 +31,8 @@ simulated nodes -> @causal-order/transport -> @causal-order/dedupe -> causal-ord
 
 If you want the full `/testing` suite to exercise `@causal-order/transport`, install the packages and run the adapter runtime against the published transport adapter entrypoint.
 
+Make sure you install the latest published `@causal-order/transport` package so the `@causal-order/transport/testing` entrypoint is available.
+
 ```bash
 npm install @causal-order/testing @causal-order/transport @causal-order/dedupe causal-order
 causal-order-testing-adapter-runtime --adapter @causal-order/transport/testing --duration 20m --time-scale 60 --profile expected-production-3way-mesh
@@ -44,6 +46,14 @@ causal-order-testing-summary artifacts/runs/<run-folder>
 ```
 
 This path is meant for consumers who want to validate the real WebSocket + JSON transport implementation under the `/testing` suite without writing custom harness glue.
+
+As of `v0.2.1`, the summary and compare tools are dedupe-aware for adapter runs. When duplicate traffic is injected and then correctly suppressed by the dedupe layer, the reporting now uses the accepted and dropped counters instead of treating the raw delivery surplus as duplicate leakage.
+
+If you want a cleaner transport sanity run before moving to the more realistic stress profiles, use `transport-sanity-mesh`:
+
+```bash
+causal-order-testing-adapter-runtime --adapter @causal-order/transport/testing --duration 10m --time-scale 60 --node-ids edge-a,edge-b,edge-c,edge-d,edge-e,edge-f,edge-g,edge-h --profile transport-sanity-mesh --run-name transport-sanity-8node-10m
+```
 
 ## What It Does
 
@@ -88,6 +98,19 @@ causal-order-testing-summary artifacts/runs/<run-folder>
 ```
 
 The package writes run artifacts under `artifacts/runs/` in the caller's working directory by default.
+
+For adapter-driven runs, interpret the summaries in this order:
+
+- transport lifecycle and error counts
+- dedupe accepted versus dropped counters
+- final ordered count
+- anomaly totals and types
+
+That keeps the report aligned with the actual pipeline semantics:
+
+```text
+delivered -> dedupe accepted/dropped -> ordered
+```
 
 ## CLI
 
@@ -234,6 +257,8 @@ Use the adapter runtime when you already have a transport implementation and wan
 
 Use the published `@causal-order/transport/testing` entrypoint when you specifically want the `/testing` suite to exercise `@causal-order/transport` directly.
 
+Use `transport-sanity-mesh` when you want a low-noise sanity pass for transport behavior before moving to `typical-real-world-mesh` or the more aggressive production-like profiles.
+
 For repository-specific development and release workflow details, see [`CONTRIBUTING.md`](https://github.com/GazaliAhmad/causal-order-test/blob/main/CONTRIBUTING.md).
 
 ## Notes
@@ -242,3 +267,4 @@ For repository-specific development and release workflow details, see [`CONTRIBU
 - The harness now loads the dedupe and ordering path through a pipeline-provider boundary, with the published `causal-order` and `@causal-order/dedupe` packages used by the default provider.
 - This extraction keeps the runtime harness and summary utilities together, but it does not include the original contract tests from the source repo.
 - Default run artifacts still land under `artifacts/runs/` in the caller's working directory.
+- `v0.2.1` tightens summary and comparison reporting so adapter-run verdicts follow the real accepted, dropped, and ordered counters more closely.

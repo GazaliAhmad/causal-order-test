@@ -1,0 +1,53 @@
+{
+  "name": "transport-sanity-mesh",
+  "description": "Low-noise mesh profile for transport sanity runs with no intentional duplicate injection, no intentional sequence reordering, and short bounded delays.",
+  "nodeWeights": {
+    "edge-a": 1.0,
+    "edge-b": 1.0,
+    "edge-c": 1.0
+  },
+  "phaseRates": {
+    "steadyEventsPerSecond": 12,
+    "chaosMultiplier": 1.1,
+    "chaosJitterMin": 0.99,
+    "chaosJitterMax": 1.02
+  },
+  "dependencies": {
+    "steadySameNodeChance": 0.28,
+    "steadyCrossNodeChance": 0.26,
+    "chaoticSameNodeChance": 0.18,
+    "chaoticCrossNodeChance": 0.32,
+    "sameNodeParentChance": 0.7,
+    "crossNodeParentChance": 0.78
+  },
+  "duplicates": {
+    "steadyChance": 0,
+    "chaoticChance": 0
+  },
+  "ordering": {
+    "steadyPreserveOrderChance": 1,
+    "chaoticPreserveOrderChance": 1
+  },
+  "delays": {
+    "steady": {
+      "baseMinMs": 8,
+      "baseMaxMs": 30,
+      "spikeChance": 0,
+      "spikeMinMs": 0,
+      "spikeMaxMs": 0
+    },
+    "chaotic": {
+      "baseMinMs": 12,
+      "baseMaxMs": 45,
+      "slowSpikeChance": 0,
+      "slowSpikeMinMs": 0,
+      "slowSpikeMaxMs": 0,
+      "lateSpikeChance": 0,
+      "lateSpikeMinMs": 0,
+      "lateSpikeMaxMs": 0,
+      "extremeSpikeChance": 0,
+      "extremeSpikeMinMs": 0,
+      "extremeSpikeMaxMs": 0
+    }
+  }
+}
