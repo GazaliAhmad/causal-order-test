@@ -2,10 +2,6 @@
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-
-import { createHlcClock, orderEventStream } from "causal-order";
-
-import { DedupeGateway } from "@causal-order/dedupe";
 import {
   HELP_TEXT,
   buildConfig,
@@ -23,6 +19,11 @@ import {
   type RuntimeConfig,
   type SimulationEvent,
 } from "./deployment-common.js";
+import { loadHarnessPipeline } from "./pipeline-loader.js";
+import type {
+  HarnessClockAdapter,
+  HarnessDedupeAdapter,
+} from "./pipeline-types.js";
 import type {
   HarnessAdapter,
   HarnessAdapterFactory,
@@ -53,7 +54,7 @@ type NodeStats = {
 type NodeState = {
   nodeId: string;
   sequence: bigint;
-  hlc: ReturnType<typeof createHlcClock>;
+  hlc: HarnessClockAdapter;
   recentLocal: RecentEvent[];
   stats: NodeStats;
   lastScheduledSendAtMs: bigint;
@@ -132,6 +133,7 @@ async function main(): Promise<void> {
   }
 
   const { adapterModule, runtimeConfig: baseConfig } = maybeHarnessConfig;
+  const pipeline = await loadHarnessPipeline(baseConfig.pipelineModule ?? null);
   const wallStartMs = Date.now();
   const artifacts = buildRunArtifacts(baseConfig, wallStartMs);
   const runtimeConfig: RuntimeConfigWithArtifacts = {
@@ -168,8 +170,8 @@ async function main(): Promise<void> {
   });
 
   const eventQueue = new AsyncQueue<SimulationEvent>();
-  const dedupeGate = new DedupeGateway({
-    ...runtimeConfig.dedupeConfig,
+  const dedupeGate = pipeline.createDedupeAdapter({
+    config: runtimeConfig.dedupeConfig,
     nowProvider: () => clock.simulationNowMs(),
   });
   const summary = createSummary(runtimeConfig, adapterModule);
@@ -186,7 +188,7 @@ async function main(): Promise<void> {
     const state: NodeState = {
       nodeId,
       sequence: 0n,
-      hlc: createHlcClock({
+      hlc: pipeline.createClockAdapter({
         nodeId,
         now: clock.simulationNowMs,
       }),
@@ -267,7 +269,7 @@ async function main(): Promise<void> {
   });
 
   const orderingPromise = (async () => {
-    for await (const batch of orderEventStream(eventQueue as any, {
+    for await (const batch of pipeline.orderEvents(eventQueue, {
       batchSize: runtimeConfig.batchSize,
       maxLateArrivalMs: runtimeConfig.maxLateArrivalMs,
       lateArrivalPolicy: runtimeConfig.lateArrivalPolicy,
@@ -961,6 +963,7 @@ function createSummary(
       profileName: config.workloadProfile?.name ?? "unknown",
       profileDescription: config.workloadProfile?.description ?? "",
       profileSource: config.profileSource ?? null,
+      pipelineModule: config.pipelineModule ?? null,
     },
     timing: {
       startedAtIso: new Date(config.wallStartMs).toISOString(),
@@ -1046,7 +1049,7 @@ function appendHeartbeat(
   config: RuntimeConfigWithArtifacts,
   summary: JsonRecord,
   clock: ReturnType<typeof createSimulationClock>,
-  dedupeGate: DedupeGateway,
+  dedupeGate: HarnessDedupeAdapter,
   completedNodes: number,
   kind = "progress",
 ): void {

@@ -1,6 +1,6 @@
 # @causal-order/testing
 
-Deterministic deployment-style runtime harness and fault-injection toolkit for `causal-order` pipelines.
+Systems-testing and runtime-validation tooling for the `causal-order` stack.
 
 Status: ready for early use. The package is usable now, but the CLI and library surface may still evolve before `1.0.0`.
 
@@ -61,16 +61,14 @@ This package gives you a deployment-style harness for stressing the `causal-orde
 From npm as a user of the package:
 
 ```bash
-npm install @causal-order/testing @causal-order/dedupe causal-order
+npm install @causal-order/testing @causal-order/transport @causal-order/dedupe causal-order
 ```
 
-If you want to test a transport package through the adapter runtime, install that package alongside `@causal-order/testing`.
-
-For `@causal-order/transport`, use the quickstart above.
+The package expects the full stack to be installed by the consumer: `@causal-order/transport -> @causal-order/dedupe -> causal-order`.
 
 ## Quick Start
 
-Run a short deployment-style simulation:
+Run a short deployment-style simulation against the installed stack:
 
 ```bash
 causal-order-testing-runtime --duration 5m --time-scale 60 --profile expected-production-3way-mesh
@@ -142,6 +140,17 @@ import {
 
 This is the intended public API for composition. The CLI runtime files remain package bins rather than import-first modules.
 
+### Focused Subpaths
+
+If you only want a narrower surface area for one part of the stack, the package also exposes focused subpaths:
+
+- `@causal-order/testing/transport`
+- `@causal-order/testing/dedupe`
+- `@causal-order/testing/order`
+- `@causal-order/testing/providers/default`
+
+Use the top-level package when you want the full harness surface. Use the focused subpaths when you want clearer imports for transport adapters, dedupe-oriented provider work, or ordering-oriented provider work.
+
 ### Adapter Contract
 
 Custom transport integrations are expected to export either `createHarnessAdapter` or a default factory that matches `HarnessAdapterFactory`.
@@ -196,7 +205,7 @@ The adapter runtime keeps ownership of:
 
 - workload generation
 - event timing, duplication, and chaos shaping
-- dedupe and ordering evaluation
+- pipeline-provider orchestration for the dedupe and ordering stages
 - artifact generation and summary reporting
 
 Your adapter is responsible for:
@@ -217,7 +226,7 @@ Use it when you want the `/testing` suite to drive the real transport implementa
 
 ## Applying It
 
-Use the baseline runtime when you want to stress the ordering and dedupe path with bundled workload profiles and fault injection.
+Use the baseline runtime when you want to stress the installed stack with bundled workload profiles and fault injection.
 
 Use the rejoin runtime when you want to simulate dark nodes, recovery windows, and rejoin pacing.
 
@@ -230,6 +239,6 @@ For repository-specific development and release workflow details, see [`CONTRIBU
 ## Notes
 
 - Built-in workload profiles now resolve relative to the installed package instead of the caller's working directory.
-- The harness imports `DedupeGateway` and dedupe config helpers from the published `@causal-order/dedupe` package instead of the original repo-local source file.
+- The harness now loads the dedupe and ordering path through a pipeline-provider boundary, with the published `causal-order` and `@causal-order/dedupe` packages used by the default provider.
 - This extraction keeps the runtime harness and summary utilities together, but it does not include the original contract tests from the source repo.
 - Default run artifacts still land under `artifacts/runs/` in the caller's working directory.

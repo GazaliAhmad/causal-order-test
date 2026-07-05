@@ -1,9 +1,5 @@
 import { appendFile, writeFile } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
-
-import { orderEventStream } from "causal-order";
-
-import { DedupeGateway } from "@causal-order/dedupe";
 import {
   createSimulationClock,
   deserializeConfig,
@@ -13,6 +9,7 @@ import {
   type RuntimeConfig,
   type SimulationEvent,
 } from "./deployment-common.js";
+import { loadHarnessPipeline } from "./pipeline-loader.js";
 
 type JsonRecord = Record<string, any>;
 
@@ -34,9 +31,9 @@ const config = deserializeConfig(JSON.parse(rawConfig) as JsonRecord) as Runtime
   };
 };
 const clock = createSimulationClock(config);
-
-const dedupeGate = new DedupeGateway({
-  ...config.dedupeConfig,
+const pipeline = await loadHarnessPipeline(config.pipelineModule ?? null);
+const dedupeGate = pipeline.createDedupeAdapter({
+  config: config.dedupeConfig,
   nowProvider: () => clock.simulationNowMs(),
 });
 
@@ -107,7 +104,7 @@ heartbeatTimer = setInterval(() => {
 }, Math.max(1_000, Math.ceil(Number(config.reportEveryMs) / config.timeScale)));
 
 try {
-  for await (const batch of orderEventStream(source() as any, {
+  for await (const batch of pipeline.orderEvents(source(), {
     batchSize: config.batchSize,
     maxLateArrivalMs: config.maxLateArrivalMs,
     lateArrivalPolicy: config.lateArrivalPolicy,
@@ -467,6 +464,7 @@ function createSummary(): JsonRecord {
       profileName: config.workloadProfile?.name ?? "unknown",
       profileDescription: config.workloadProfile?.description ?? "",
       profileSource: config.profileSource ?? null,
+      pipelineModule: config.pipelineModule ?? null,
     },
     timing: {
       startedAtIso: new Date(config.wallStartMs).toISOString(),
@@ -587,7 +585,9 @@ function buildDuplicateLeakRecord(anomaly: JsonRecord): JsonRecord | null {
     repeatedSeenAtMs !== null && repeatedEventTimeMs !== null
       ? repeatedSeenAtMs - repeatedEventTimeMs
       : null;
-  const activeWindowSeconds = dedupeGate.getStats().activeWindowSeconds;
+  const activeWindowSeconds = Number(
+    dedupeGate.getStats().activeWindowSeconds ?? 0,
+  );
   const activeWindowMs = BigInt(Math.round(activeWindowSeconds * 1000));
 
   return {

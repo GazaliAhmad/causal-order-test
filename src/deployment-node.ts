@@ -1,7 +1,5 @@
 import { createConnection } from "node:net";
 
-import { createHlcClock } from "causal-order";
-
 import {
   createSimulationClock,
   deserializeConfig,
@@ -17,6 +15,7 @@ import {
   type RuntimeConfig,
   type SimulationEvent,
 } from "./deployment-common.js";
+import { loadHarnessPipeline } from "./pipeline-loader.js";
 
 type JsonRecord = Record<string, any>;
 
@@ -32,7 +31,8 @@ const config = deserializeConfig(JSON.parse(rawConfig) as JsonRecord) as Runtime
   wallStartMs: number;
 };
 const clock = createSimulationClock(config);
-const hlc = createHlcClock({ nodeId, now: clock.simulationNowMs });
+const pipeline = await loadHarnessPipeline(config.pipelineModule ?? null);
+const hlc = pipeline.createClockAdapter({ nodeId, now: clock.simulationNowMs });
 const profile = config.workloadProfile;
 const faultInjection = config.faultInjection;
 const isDarkNode = faultInjection.darkNodeIds.includes(nodeId);

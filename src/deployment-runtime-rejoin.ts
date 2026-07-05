@@ -320,6 +320,7 @@ function writeFallbackSummary(
       profileDescription: config.workloadProfile?.description ?? "",
       profileSource: config.profileSource ?? null,
       rejoinShaping: serializeRejoinShapingConfig(rejoinShaping),
+      pipelineModule: config.pipelineModule ?? null,
     },
     timing: {
       startedAtIso: new Date(config.wallStartMs).toISOString(),

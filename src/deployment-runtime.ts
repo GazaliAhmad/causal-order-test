@@ -302,6 +302,7 @@ function writeFallbackSummary(
       profileName: config.workloadProfile?.name ?? "unknown",
       profileDescription: config.workloadProfile?.description ?? "",
       profileSource: config.profileSource ?? null,
+      pipelineModule: config.pipelineModule ?? null,
     },
     timing: {
       startedAtIso: new Date(config.wallStartMs).toISOString(),
