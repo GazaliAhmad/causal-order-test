@@ -1,12 +1,6 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { EventEnvelope, HlcTimestamp } from "causal-order/types";
-import {
-  loadDedupeGatewayConfigFile,
-  type DedupeGatewayFileConfig,
-  type DedupePreset,
-} from "@causal-order/dedupe";
 
 const PROFILE_DIR = resolve(
   dirname(fileURLToPath(import.meta.url)),
@@ -16,6 +10,11 @@ const PROFILE_DIR = resolve(
 );
 
 export type LateArrivalPolicy = "flag" | "drop" | "emit_correction" | "fail";
+export type DedupePreset =
+  | "standard"
+  | "heavy-duplicates"
+  | "high-latency"
+  | "cross-node-busy";
 
 export interface WorkloadProfile {
   name: string;
@@ -95,7 +94,9 @@ export interface FaultInjectionConfig {
   jitterSpikeMaxMs: bigint;
 }
 
-export type HybridClock = HlcTimestamp & Record<string, unknown>;
+export interface HybridClock extends Record<string, unknown> {
+  physicalTimeMs: bigint;
+}
 
 export interface EventPayload {
   phase?: string;
@@ -106,8 +107,22 @@ export interface EventPayload {
   [key: string]: unknown;
 }
 
-export interface SimulationEvent extends EventEnvelope<EventPayload> {
+export interface SimulationEvent {
+  id: string;
+  nodeId: string;
+  clock: HybridClock;
   payload: EventPayload;
+  parentEventId?: string;
+  dependencyEventIds?: string[];
+  sequence?: bigint;
+  traceId?: string | null;
+  ingestedAt?: bigint;
+  [key: string]: unknown;
+}
+
+export interface RuntimeDedupeConfig {
+  preset?: string;
+  [key: string]: unknown;
 }
 
 export interface HintEvent {
@@ -139,11 +154,12 @@ export interface RuntimeConfig {
   allowUnknownOrder: boolean;
   detectAnomalies: boolean;
   tieBreaker: string;
-  dedupeConfig: DedupeGatewayFileConfig;
+  dedupeConfig: RuntimeDedupeConfig;
   nodeIds: string[];
   faultInjection: FaultInjectionConfig;
   workloadProfile: WorkloadProfile;
   profileSource: string | null;
+  pipelineModule?: string | null;
   wallStartMs?: number;
   artifacts?: RuntimeArtifacts;
 }
@@ -226,10 +242,11 @@ export const DEFAULTS = {
   allowUnknownOrder: true,
   detectAnomalies: true,
   tieBreaker: "ingestion_order",
-  dedupePreset: "standard" as DedupePreset,
+  dedupePreset: "standard",
   nodeIds: [...DEFAULT_SINGLE_CLUSTER_NODE_IDS],
   profile: DEFAULT_WORKLOAD_PROFILE.name,
   profileFile: null as string | null,
+  pipelineModule: null as string | null,
   darkNodeIds: [] as string[],
   darkIntervalMs: parseDurationToMs("25m"),
   darkDurationMs: parseDurationToMs("4m"),
@@ -275,6 +292,7 @@ Options:
   --output <path>              Explicit summary JSON path
   --output-dir <path>          Base directory for run artifacts. Default: artifacts/runs
   --run-name <value>           Optional label appended to the run folder name
+  --pipeline <specifier>       Package name, subpath, or file path that supplies clock/dedupe/ordering adapters
   --profile <value>            Built-in or local profile name from profiles/. Default: balanced-default
   --profile-file <path>        Explicit workload profile JSON file
   --sample-limit <n>           Number of anomaly/correction samples to retain. Default: 20
@@ -343,6 +361,7 @@ export function buildConfig(argv: string[]): RuntimeConfig | { help: true } {
     nodeIds: resolvedNodeIds,
     faultInjection,
     workloadProfile: alignedWorkloadProfile,
+    pipelineModule: parsed.pipelineModule ?? DEFAULTS.pipelineModule,
     profileSource: parsed.profileFile
       ? resolve(parsed.profileFile)
       : parsed.profile && parsed.profile !== DEFAULT_WORKLOAD_PROFILE.name
@@ -497,6 +516,10 @@ function parseArgs(argv: string[]) {
         result.runName = requireValue(rawKey, value);
         index += inlineValue === undefined ? 1 : 0;
         break;
+      case "--pipeline":
+        result.pipelineModule = requireValue(rawKey, value);
+        index += inlineValue === undefined ? 1 : 0;
+        break;
       case "--profile":
         result.profile = requireValue(rawKey, value);
         index += inlineValue === undefined ? 1 : 0;
@@ -535,18 +558,31 @@ function requireValue(flag: string, value?: string): string {
 
 function resolveRuntimeDedupeConfig(
   parsed: Record<string, any>,
-): DedupeGatewayFileConfig {
+): RuntimeDedupeConfig {
   if (parsed.dedupeConfigPath && parsed.dedupePreset !== undefined) {
     throw new Error("Choose either --dedupe-config or --dedupe-preset, not both");
   }
 
   if (parsed.dedupeConfigPath) {
-    return loadDedupeGatewayConfigFile(parsed.dedupeConfigPath);
+    return readJsonObject(parsed.dedupeConfigPath, "dedupe config");
   }
 
   return {
     preset: parsed.dedupePreset ?? DEFAULTS.dedupePreset,
   };
+}
+
+function readJsonObject(
+  path: string,
+  label: string,
+): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    return expectObjectRecord(parsed, path, label);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Unable to read ${label} ${path}: ${message}`);
+  }
 }
 
 function resolveFaultInjectionConfig(

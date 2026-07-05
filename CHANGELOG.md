@@ -2,6 +2,15 @@
 
 All notable changes to `@causal-order/testing` will be documented in this file.
 
+## 0.2.0
+
+- Added a pluggable pipeline provider boundary so `causal-order` and `@causal-order/dedupe` can be supplied through harness adapters instead of being hard-wired into the harness core.
+- Added shared pipeline provider TypeScript interfaces and exported them from the package entrypoint for custom clock, dedupe, and ordering integrations.
+- Added dynamic pipeline loading with a new `--pipeline <specifier>` runtime option while keeping the current `causal-order` and `@causal-order/dedupe` behavior as the default provider.
+- Refactored the deployment and adapter runtimes to consume the new pipeline provider contract across standard, rejoin, and adapter-driven execution paths.
+- Added focused package subpaths for narrower stack surfaces: `@causal-order/testing/transport`, `@causal-order/testing/dedupe`, `@causal-order/testing/order`, and `@causal-order/testing/providers/default`.
+- Aligned the package metadata and docs around the full-stack peer dependency model for `@causal-order/transport`, `@causal-order/dedupe`, and `causal-order`.
+
 ## 0.1.1
 
 - Added an adapter-driven runtime CLI so transport implementations can be exercised through the same deployment-style harness.

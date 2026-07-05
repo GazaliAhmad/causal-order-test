@@ -1,7 +1,7 @@
 {
   "name": "@causal-order/testing",
-  "version": "0.1.1",
-  "description": "Deterministic deployment-style runtime harness and fault-injection toolkit for causal-order pipelines.",
+  "version": "0.2.0",
+  "description": "Systems-testing and runtime-validation tooling for the causal-order stack.",
   "author": "Gazali Ahmad",
   "license": "MIT",
   "repository": {
@@ -20,6 +20,22 @@
     ".": {
       "types": "./.build/src/index.d.ts",
       "import": "./.build/src/index.js"
+    },
+    "./transport": {
+      "types": "./.build/src/transport/index.d.ts",
+      "import": "./.build/src/transport/index.js"
+    },
+    "./dedupe": {
+      "types": "./.build/src/dedupe/index.d.ts",
+      "import": "./.build/src/dedupe/index.js"
+    },
+    "./order": {
+      "types": "./.build/src/order/index.d.ts",
+      "import": "./.build/src/order/index.js"
+    },
+    "./providers/default": {
+      "types": "./.build/src/default-pipeline.d.ts",
+      "import": "./.build/src/default-pipeline.js"
     }
   },
   "bin": {
@@ -76,8 +92,9 @@
     "summary:compare": "npm run build && node .build/src/compare-runs.js",
     "runtime:adapter": "npm run build && node .build/src/adapter-runtime.js"
   },
-  "dependencies": {
+  "peerDependencies": {
     "@causal-order/dedupe": "^1.1.1",
+    "@causal-order/transport": "^0.1.1",
     "causal-order": "^1.0.0"
   },
   "devDependencies": {
