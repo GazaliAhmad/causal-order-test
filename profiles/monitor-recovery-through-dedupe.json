@@ -1,0 +1,17 @@
+{
+  "name": "monitor-recovery-through-dedupe",
+  "description": "Monitor profile for replay-through-dedupe recovery checks with meaningful cross-node causality and moderate backlog pressure.",
+  "dependencies": {
+    "steadyCrossNodeChance": 0.34,
+    "chaoticCrossNodeChance": 0.52,
+    "crossNodeParentChance": 0.78
+  },
+  "phaseRates": {
+    "steadyEventsPerSecond": 16,
+    "chaosMultiplier": 1.65
+  },
+  "duplicates": {
+    "steadyChance": 0.0012,
+    "chaoticChance": 0.007
+  }
+}

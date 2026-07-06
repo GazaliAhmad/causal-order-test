@@ -2,6 +2,31 @@
 
 All notable changes to `@causal-order/testing` will be documented in this file.
 
+## 0.2.6
+
+- Added a dedicated `monitor-replay-retry-backoff` scenario that forces a replay delivery failure so monitor retry/backoff behavior can be observed through the harness.
+- Extended monitor-aware summary and compare reporting with retry-waiting backlog, replay failure streak, next-retry visibility, and injected replay-failure markers.
+
+## 0.2.5
+
+- Extended `causal-order-testing-compare` with monitor-aware recovery metrics so two outage runs can be contrasted by buffering posture, replay lifecycle, drained completion, and scenario transitions.
+- Added replay-path and replay-session comparison output derived from `monitor-replay.ndjson`, plus component transition summaries derived from `monitor-health.ndjson`.
+
+## 0.2.4
+
+- Added compact replay-phase analysis to monitor-aware adapter-run summaries so healthy flow, dedupe bypass, order buffering, replay-through-dedupe, and drained completion are visible without reading raw NDJSON artifacts.
+- Extended `causal-order-testing-summary` to reconstruct replay path and outage transitions automatically from `monitor-replay.ndjson` and `monitor-health.ndjson`.
+
+## 0.2.3
+
+- Added an optional monitor adapter boundary to the shared pipeline provider contract so `@causal-order/monitor` can participate in the harness without replacing the existing clock, dedupe, ordering, or transport seams.
+- Extended runtime config and artifact planning with monitor-aware settings and outputs, including `monitor-heartbeats.ndjson`, `monitor-health.ndjson`, `monitor-replay.ndjson`, and `monitor-summary.json`.
+- Updated the default pipeline to instantiate `TransportMonitorAdapter` dynamically when monitor mode is enabled, while preserving the old non-monitor flow as the default path.
+- Wired the adapter runtime and deployment collector to route ingress through monitor when enabled and to emit monitor-aware health, routing, and replay telemetry.
+- Extended human-readable run summaries with monitor state, routing, replay, and pending-backlog visibility.
+- Added first monitor scenario profiles for healthy buffering, transport outage, dedupe outage, order outage, dual outage, and replay-through-dedupe recovery.
+- Declared `@causal-order/monitor` as a peer dependency for the testing package.
+
 ## 0.2.2
 
 - Added wall-clock summary compatibility for `@causal-order/transport` artifacts under `artifacts/transport-runs/`, including the nested timing, generator, ordering, process, and heartbeat fields used by that harness.

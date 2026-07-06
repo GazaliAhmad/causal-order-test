@@ -1,0 +1,20 @@
+{
+  "name": "monitor-order-outage",
+  "description": "Monitor profile for causal-order outage buffering and replay validation with moderate pressure and noticeable latency spikes.",
+  "phaseRates": {
+    "steadyEventsPerSecond": 15,
+    "chaosMultiplier": 1.7
+  },
+  "delays": {
+    "chaotic": {
+      "baseMinMs": 35,
+      "baseMaxMs": 220,
+      "slowSpikeChance": 0.08,
+      "slowSpikeMinMs": 1200,
+      "slowSpikeMaxMs": 7000,
+      "lateSpikeChance": 0.01,
+      "lateSpikeMinMs": 6000,
+      "lateSpikeMaxMs": 20000
+    }
+  }
+}

@@ -1,6 +1,6 @@
 {
   "name": "@causal-order/testing",
-  "version": "0.2.2",
+  "version": "0.2.6",
   "description": "Systems-testing and runtime-validation tooling for the causal-order stack.",
   "author": "Gazali Ahmad",
   "license": "MIT",
@@ -49,6 +49,8 @@
   },
   "files": [
     ".build/",
+    "!.build/src/smoke-loopback-adapter.d.ts",
+    "!.build/src/smoke-loopback-adapter.js",
     "bin/",
     "profiles/",
     "README.md",
@@ -93,9 +95,10 @@
     "runtime:adapter": "npm run build && node .build/src/adapter-runtime.js"
   },
   "peerDependencies": {
-    "@causal-order/dedupe": "^1.1.1",
-    "@causal-order/transport": "^0.1.1",
-    "causal-order": "^1.0.0"
+    "@causal-order/monitor": ">=0.0.9",
+    "@causal-order/dedupe": ">=1.1.1",
+    "@causal-order/transport": ">=0.1.1",
+    "causal-order": ">=1.0.0"
   },
   "devDependencies": {
     "@types/node": "^25.9.2",
