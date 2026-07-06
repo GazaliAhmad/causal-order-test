@@ -95,10 +95,10 @@
     "runtime:adapter": "npm run build && node .build/src/adapter-runtime.js"
   },
   "peerDependencies": {
-    "@causal-order/monitor": "^0.0.7",
-    "@causal-order/dedupe": "^1.1.1",
-    "@causal-order/transport": "^0.1.1",
-    "causal-order": "^1.0.0"
+    "@causal-order/monitor": ">=0.0.9",
+    "@causal-order/dedupe": ">=1.1.1",
+    "@causal-order/transport": ">=0.1.1",
+    "causal-order": ">=1.0.0"
   },
   "devDependencies": {
     "@types/node": "^25.9.2",
