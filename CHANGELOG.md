@@ -2,6 +2,12 @@
 
 All notable changes to `@causal-order/testing` will be documented in this file.
 
+## 0.2.2
+
+- Added wall-clock summary compatibility for `@causal-order/transport` artifacts under `artifacts/transport-runs/`, including the nested timing, generator, ordering, process, and heartbeat fields used by that harness.
+- Verified the wall-clock compatibility fix against a real `4h` `typical-real-world-mesh` transport run.
+- Updated the README so the published reporting flow is documented for both adapter-runtime artifacts and `/transport` wall-clock artifacts.
+
 ## 0.2.1
 
 - Updated the adapter-run summary logic so dedupe traffic is judged against `accepted + dropped == delivered` when dedupe telemetry is available.

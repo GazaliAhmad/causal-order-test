@@ -7,6 +7,33 @@ import { resolve } from "node:path";
 const RUNS_DIR = resolve("artifacts/runs");
 
 type JsonRecord = Record<string, any>;
+type SummaryKind = "adapter-runtime" | "wallclock-transport";
+
+interface NormalizedSummary {
+  kind: SummaryKind;
+  status: string;
+  model: string;
+  profileName: string;
+  profileSource: string;
+  generated: number;
+  delivered: number;
+  accepted: number;
+  dropped: number;
+  duplicatesInjected: number;
+  ordered: number;
+  anomalies: number;
+  late: number;
+  errors: number;
+  warnings: number;
+  byType: JsonRecord;
+  sampleAnomalies: JsonRecord[];
+  maxQueue: number;
+  wallElapsedMs: number;
+  startedAtIso: string;
+  finishedAtIso: string;
+  transportNodeStats: JsonRecord;
+  currentDedupeCacheSize: number;
+}
 
 function main(): void {
   const pathArg = process.argv.slice(2).find((token) => token !== "--help");
@@ -21,7 +48,10 @@ function main(): void {
       const summary = JSON.parse(await readFile(summaryPath, "utf8")) as JsonRecord;
       const runDir = resolve(summaryPath, "..");
       const runtimeConfig = await loadOptionalJson(resolve(runDir, "run-config.json"));
-      const heartbeats = await loadNdjson(resolve(runDir, "heartbeats.ndjson"));
+      const heartbeats = await loadPreferredNdjson(runDir, [
+        "heartbeats.ndjson",
+        "heartbeat.ndjson",
+      ]);
       const lifecycle = await loadNdjson(resolve(runDir, "lifecycle.ndjson"));
       console.log(buildReport(runDir, summary, runtimeConfig, heartbeats, lifecycle));
     })
@@ -100,6 +130,17 @@ async function loadNdjson(path: string): Promise<JsonRecord[]> {
   return rows;
 }
 
+async function loadPreferredNdjson(runDir: string, filenames: string[]): Promise<JsonRecord[]> {
+  for (const filename of filenames) {
+    const path = resolve(runDir, filename);
+    if (existsSync(path)) {
+      return loadNdjson(path);
+    }
+  }
+
+  return [];
+}
+
 async function loadOptionalJson(path: string): Promise<JsonRecord | null> {
   if (!existsSync(path)) {
     return null;
@@ -115,50 +156,53 @@ function buildReport(
   heartbeats: JsonRecord[],
   lifecycle: JsonRecord[],
 ): string {
-  const outcome = summary.outcome ?? {};
-  const timing = summary.timing ?? {};
-  const config = summary.config ?? {};
-  const stream = summary.stream ?? {};
-  const simulation = summary.simulation ?? {};
-  const transport = summary.transport ?? {};
   const dedupe = summary.dedupe ?? {};
+  const normalized = normalizeSummary(summary);
   const hasDedupeTelemetry = Object.keys(dedupe).length > 0;
   const dedupeWindow = resolveDedupeWindow(summary, runtimeConfig);
 
-  const status = outcome.status ?? "unknown";
-  const model = config.model ?? "single_process";
-  const profileName = config.profileName ?? "unknown";
-  const profileSource = config.profileSource ?? "unknown";
-  const generated = Number(simulation.generated ?? 0);
-  const delivered = Number(
-    simulation.delivered ?? transport.receivedEvents ?? simulation.sent ?? 0,
-  );
-  const accepted = Number(dedupe.acceptedEvents ?? 0);
-  const dropped = Number(dedupe.droppedDuplicates ?? 0);
-  const duplicatesInjected = Number(simulation.duplicatesInjected ?? 0);
-  const ordered = Number(stream.orderedEvents ?? 0);
-  const anomalies = Number(stream.anomalies ?? 0);
-  const late = Number(stream.byAnomalyType?.late_arrival ?? 0);
-  const errors = Number(stream.byAnomalySeverity?.error ?? 0);
-  const warnings = Number(stream.byAnomalySeverity?.warning ?? 0);
-  const byType = stream.byAnomalyType ?? {};
-  const sampleAnomalies = summary.samples?.anomalies ?? [];
-  const maxQueue = Number(
-    simulation.maxQueueDepth ?? simulation.maxPendingQueueDepth ?? 0,
-  );
-  const wallElapsedMs = Number(timing.wallElapsedMs ?? 0);
+  const status = normalized.status;
+  const model = normalized.model;
+  const profileName = normalized.profileName;
+  const profileSource = normalized.profileSource;
+  const generated = normalized.generated;
+  const delivered = normalized.delivered;
+  const accepted = normalized.accepted;
+  const dropped = normalized.dropped;
+  const duplicatesInjected = normalized.duplicatesInjected;
+  const ordered = normalized.ordered;
+  const anomalies = normalized.anomalies;
+  const late = normalized.late;
+  const errors = normalized.errors;
+  const warnings = normalized.warnings;
+  const byType = normalized.byType;
+  const sampleAnomalies = normalized.sampleAnomalies;
+  const maxQueue = normalized.maxQueue;
+  const wallElapsedMs = normalized.wallElapsedMs;
 
   let peakRssMb: number | null = null;
   let lastRssMb: number | null = null;
   if (heartbeats.length > 0) {
     peakRssMb =
-      Math.max(...heartbeats.map((row) => Number(row.rssBytes ?? 0)), 0) /
+      Math.max(
+        ...heartbeats.map((row) =>
+          Number(row.rssBytes ?? row.process?.rssBytes ?? 0),
+        ),
+        0,
+      ) /
       (1024 * 1024);
-    lastRssMb = Number(heartbeats.at(-1)?.rssBytes ?? 0) / (1024 * 1024);
+    lastRssMb =
+      Number(heartbeats.at(-1)?.rssBytes ?? heartbeats.at(-1)?.process?.rssBytes ?? 0) /
+      (1024 * 1024);
+  } else if (normalized.kind === "wallclock-transport") {
+    peakRssMb = Number(summary.process?.rssBytes?.maxRssBytes ?? 0) / (1024 * 1024);
+    lastRssMb = Number(summary.process?.rssBytes?.finalRssBytes ?? 0) / (1024 * 1024);
   }
   const peakDedupeCacheSize = Math.max(
-    Number(dedupe.currentCacheSize ?? 0),
-    ...heartbeats.map((row) => Number(row.dedupe?.currentCacheSize ?? 0)),
+    normalized.currentDedupeCacheSize,
+    ...heartbeats.map((row) =>
+      Number(row.dedupe?.currentCacheSize ?? row.dedupe?.cacheSize ?? 0),
+    ),
   );
 
   const { assessment, reasons } = assessRun({
@@ -199,10 +243,10 @@ function buildReport(
   lines.push(`Outcome: ${outcomeLine}`);
   lines.push(`Profile: ${profileName} | Source: ${profileSource}`);
   lines.push(
-    `Timing: wall=${formatDurationMs(wallElapsedMs)} | started=${timing.startedAtIso ?? "unknown"} | finished=${timing.finishedAtIso ?? "unknown"}`,
+    `Timing: wall=${formatDurationMs(wallElapsedMs)} | started=${normalized.startedAtIso} | finished=${normalized.finishedAtIso}`,
   );
   lines.push(
-    `Traffic: generated=${generated} | delivered=${delivered} | ordered=${ordered} | duplicates=${Number(simulation.duplicatesInjected ?? 0)}`,
+    `Traffic: generated=${generated} | delivered=${delivered} | ordered=${ordered} | duplicates=${duplicatesInjected}`,
   );
   lines.push(
     `Anomalies: total=${anomalies} | late=${late} | warn=${warnings} | error=${errors}`,
@@ -224,7 +268,7 @@ function buildReport(
     const dedupeParts = [
       `accepted=${accepted}`,
       `dropped=${dropped}`,
-      `cache=${Number(dedupe.currentCacheSize ?? 0)}`,
+      `cache=${normalized.currentDedupeCacheSize}`,
       `window=${Number(dedupe.activeWindowSeconds ?? 0)}s`,
     ];
     if (dedupeWindow.configuredFloorSeconds !== null) {
@@ -245,14 +289,20 @@ function buildReport(
     lines.push(`Memory: last_rss=${lastRssMb.toFixed(1)}MB | peak_rss=${peakRssMb.toFixed(1)}MB`);
   }
 
-  const nodeStats = transport.nodeStats ?? {};
+  const nodeStats = normalized.transportNodeStats;
   if (Object.keys(nodeStats).length > 0) {
     lines.push("Nodes:");
     for (const nodeId of Object.keys(nodeStats).sort()) {
       const stats = nodeStats[nodeId] ?? {};
-      lines.push(
-        `  ${nodeId}: generated=${Number(stats.generated ?? 0)} | sent=${Number(stats.sent ?? 0)} | crossNodeDeps=${Number(stats.crossNodeDependencies ?? 0)} | sameNodeDeps=${Number(stats.sameNodeDependencies ?? 0)} | remoteHints=${Number(stats.remoteHintsReceived ?? 0)} | maxPending=${Number(stats.maxPendingQueueDepth ?? 0)}`,
-      );
+      if (normalized.kind === "wallclock-transport") {
+        lines.push(
+          `  ${nodeId}: generated=${Number(stats.generatedEvents ?? 0)} | sent=${Number(stats.sentEvents ?? 0)} | crossNodeDeps=${Number(stats.crossNodeDependencies ?? 0)} | sameNodeDeps=${Number(stats.sameNodeDependencies ?? 0)} | remoteHints=0 | maxPending=${Number(stats.maxPendingDeliveries ?? 0)}`,
+        );
+      } else {
+        lines.push(
+          `  ${nodeId}: generated=${Number(stats.generated ?? 0)} | sent=${Number(stats.sent ?? 0)} | crossNodeDeps=${Number(stats.crossNodeDependencies ?? 0)} | sameNodeDeps=${Number(stats.sameNodeDependencies ?? 0)} | remoteHints=${Number(stats.remoteHintsReceived ?? 0)} | maxPending=${Number(stats.maxPendingQueueDepth ?? 0)}`,
+        );
+      }
     }
   }
 
@@ -289,6 +339,96 @@ function buildReport(
   }
 
   return lines.join("\n");
+}
+
+function detectSummaryKind(summary: JsonRecord): SummaryKind {
+  if (
+    summary?.generator &&
+    summary?.ordering &&
+    summary?.timing?.wallStartedAtIso !== undefined
+  ) {
+    return "wallclock-transport";
+  }
+
+  return "adapter-runtime";
+}
+
+function normalizeSummary(summary: JsonRecord): NormalizedSummary {
+  const kind = detectSummaryKind(summary);
+
+  if (kind === "wallclock-transport") {
+    const outcome = summary.outcome ?? {};
+    const timing = summary.timing ?? {};
+    const config = summary.config ?? {};
+    const generator = summary.generator ?? {};
+    const transport = summary.transport ?? {};
+    const ordering = summary.ordering ?? {};
+    const dedupe = summary.dedupe ?? {};
+
+    return {
+      kind,
+      status: String(outcome.status ?? "unknown"),
+      model: "transport_adapter",
+      profileName: String(config.profile ?? "unknown"),
+      profileSource: String(config.profileSource ?? "repo wall-clock harness"),
+      generated: Number(generator.generatedEvents ?? 0),
+      delivered: Number(transport.receivedEvents ?? generator.sentEvents ?? 0),
+      accepted: Number(dedupe.acceptedEvents ?? 0),
+      dropped: Number(dedupe.droppedDuplicates ?? 0),
+      duplicatesInjected: Number(generator.duplicatesInjected ?? 0),
+      ordered: Number(ordering.orderedEvents ?? 0),
+      anomalies: Number(ordering.anomalies ?? 0),
+      late: Number(ordering.byAnomalyType?.late_arrival ?? 0),
+      errors: Number(ordering.byAnomalySeverity?.error ?? 0),
+      warnings: Number(ordering.byAnomalySeverity?.warning ?? 0),
+      byType: ordering.byAnomalyType ?? {},
+      sampleAnomalies: [],
+      maxQueue: Number(transport.maxEventQueueDepth ?? 0),
+      wallElapsedMs: Number(timing.wallElapsedMs ?? 0),
+      startedAtIso: String(timing.wallStartedAtIso ?? "unknown"),
+      finishedAtIso: String(timing.wallEndedAtIso ?? "unknown"),
+      transportNodeStats: generator.perNode ?? {},
+      currentDedupeCacheSize: Number(dedupe.cacheSize ?? 0),
+    };
+  }
+
+  const outcome = summary.outcome ?? {};
+  const timing = summary.timing ?? {};
+  const config = summary.config ?? {};
+  const stream = summary.stream ?? {};
+  const simulation = summary.simulation ?? {};
+  const transport = summary.transport ?? {};
+  const dedupe = summary.dedupe ?? {};
+
+  return {
+    kind,
+    status: String(outcome.status ?? "unknown"),
+    model: String(config.model ?? "single_process"),
+    profileName: String(config.profileName ?? "unknown"),
+    profileSource: String(config.profileSource ?? "unknown"),
+    generated: Number(simulation.generated ?? 0),
+    delivered: Number(
+      simulation.delivered ?? transport.receivedEvents ?? simulation.sent ?? 0,
+    ),
+    accepted: Number(dedupe.acceptedEvents ?? 0),
+    dropped: Number(dedupe.droppedDuplicates ?? 0),
+    duplicatesInjected: Number(simulation.duplicatesInjected ?? 0),
+    ordered: Number(stream.orderedEvents ?? 0),
+    anomalies: Number(stream.anomalies ?? 0),
+    late: Number(stream.byAnomalyType?.late_arrival ?? 0),
+    errors: Number(stream.byAnomalySeverity?.error ?? 0),
+    warnings: Number(stream.byAnomalySeverity?.warning ?? 0),
+    byType: stream.byAnomalyType ?? {},
+    sampleAnomalies: summary.samples?.anomalies ?? [],
+    maxQueue: Number(
+      simulation.maxQueueDepth ?? simulation.maxPendingQueueDepth ?? 0,
+    ),
+    wallElapsedMs: Number(timing.wallElapsedMs ?? 0),
+    startedAtIso: String(timing.startedAtIso ?? "unknown"),
+    finishedAtIso: String(timing.finishedAtIso ?? "unknown"),
+    transportNodeStats: transport.nodeStats ?? {},
+    currentDedupeCacheSize: Number(dedupe.currentCacheSize ?? 0),
+  };
 }
 
 function resolveDedupeWindow(
@@ -340,7 +480,9 @@ function buildDedupeValidationLines(input: {
 }): string[] {
   const accepted = Number(input.dedupe.acceptedEvents ?? 0);
   const dropped = Number(input.dedupe.droppedDuplicates ?? 0);
-  const currentCacheSize = Number(input.dedupe.currentCacheSize ?? 0);
+  const currentCacheSize = Number(
+    input.dedupe.currentCacheSize ?? input.dedupe.cacheSize ?? 0,
+  );
   const pressureRatio = accepted > 0 ? input.peakDedupeCacheSize / accepted : 0;
 
   const lines: string[] = [];
