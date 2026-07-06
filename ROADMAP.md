@@ -2,8 +2,9 @@
 
 ## Current Baseline
 
-- `0.2.1` is the current publish baseline.
-- Adapter-run summaries and run comparisons are now dedupe-aware when the runtime records accepted and dropped counters.
+- `0.2.2` is the current publish baseline.
+- `0.2.1` established dedupe-aware adapter-run summaries and comparisons when the runtime records accepted and dropped counters.
+- `0.2.2` extends the published summary and compare CLIs so they also read `@causal-order/transport` wall-clock artifacts under `artifacts/transport-runs/`.
 - The published `@causal-order/testing` flow is now aligned with the published `@causal-order/transport/testing` consumer path.
 - A new `transport-sanity-mesh` profile now provides a low-noise baseline for transport verification before heavier stress runs.
 - The next iteration should build on that clearer reporting baseline instead of treating expected dedupe drops as duplicate leakage.
@@ -18,7 +19,7 @@ Make `@causal-order/testing` a thinner harness so it contributes less memory ove
 
 ### Why This Iteration
 
-The current `0.2.1` shape is much cleaner than earlier versions:
+The current `0.2.1` / `0.2.2` shape is much cleaner than earlier versions:
 
 - transport is adapter-driven
 - dedupe and ordering now sit behind a pipeline-provider boundary
@@ -38,6 +39,7 @@ The next iteration should reduce that live-run footprint and make the stack unde
 It should also preserve the newer reporting discipline:
 
 - adapter-run verdicts should track the real accepted, dropped, and ordered counters
+- wall-clock transport summaries should stay compatible with the published reporting CLIs
 - summary heuristics should stay aligned with the runtime pipeline semantics
 - future reporting changes should be validated against real installed-package runs, not only synthetic smoke output
 

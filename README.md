@@ -49,6 +49,11 @@ This path is meant for consumers who want to validate the real WebSocket + JSON 
 
 As of `v0.2.1`, the summary and compare tools are dedupe-aware for adapter runs. When duplicate traffic is injected and then correctly suppressed by the dedupe layer, the reporting now uses the accepted and dropped counters instead of treating the raw delivery surplus as duplicate leakage.
 
+As of `v0.2.2`, the summary and compare tools also understand the wall-clock artifact shape produced by `@causal-order/transport` under `artifacts/transport-runs/`. That means the published CLI can now read both:
+
+- `/testing` adapter-runtime artifacts under `artifacts/runs/`
+- `/transport` wall-clock artifacts under `artifacts/transport-runs/`
+
 If you want a cleaner transport sanity run before moving to the more realistic stress profiles, use `transport-sanity-mesh`:
 
 ```bash
@@ -98,6 +103,13 @@ causal-order-testing-summary artifacts/runs/<run-folder>
 ```
 
 The package writes run artifacts under `artifacts/runs/` in the caller's working directory by default.
+
+If you are inspecting a wall-clock transport run produced by the `@causal-order/transport` repo harness instead, point the same summary and compare commands at the run folder under `artifacts/transport-runs/`:
+
+```bash
+causal-order-testing-summary artifacts/transport-runs/<run-folder>
+causal-order-testing-compare artifacts/transport-runs/<older-run> artifacts/transport-runs/<newer-run>
+```
 
 For adapter-driven runs, interpret the summaries in this order:
 
@@ -259,6 +271,8 @@ Use the published `@causal-order/transport/testing` entrypoint when you specific
 
 Use `transport-sanity-mesh` when you want a low-noise sanity pass for transport behavior before moving to `typical-real-world-mesh` or the more aggressive production-like profiles.
 
+Use the same summary and compare CLIs for `/transport` wall-clock artifacts when you want the published `@causal-order/testing` reporting layer to read long-run transport validation output directly.
+
 For repository-specific development and release workflow details, see [`CONTRIBUTING.md`](https://github.com/GazaliAhmad/causal-order-test/blob/main/CONTRIBUTING.md).
 
 ## Notes
@@ -268,3 +282,4 @@ For repository-specific development and release workflow details, see [`CONTRIBU
 - This extraction keeps the runtime harness and summary utilities together, but it does not include the original contract tests from the source repo.
 - Default run artifacts still land under `artifacts/runs/` in the caller's working directory.
 - `v0.2.1` tightens summary and comparison reporting so adapter-run verdicts follow the real accepted, dropped, and ordered counters more closely.
+- `v0.2.2` extends that reporting layer so the same published CLI can also read `/transport` wall-clock artifacts under `artifacts/transport-runs/`.

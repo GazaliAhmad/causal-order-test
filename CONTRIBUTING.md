@@ -34,11 +34,11 @@ The published package declares those stack packages as peer dependencies. For lo
 - Releases publish through GitHub Releases and the repo's GitHub Actions workflow.
 - The package metadata assumes the GitHub repo is `https://github.com/GazaliAhmad/causal-order-test`.
 - The npm package name is `@causal-order/testing`.
-- The current release target is `v0.2.1`, and the package version in `package.json` and `package-lock.json` should match before the GitHub Release is published.
+- The current release target is `v0.2.2`, and the package version in `package.json` and `package-lock.json` should match before the GitHub Release is published.
 - Publishing is intended to use npm Trusted Publisher with GitHub Actions OIDC rather than an `NPM_TOKEN` secret.
 - The publish workflow currently runs on `ubuntu-latest` with `actions/checkout@v6`, `actions/setup-node@v6`, and Node 24.
 - Release validation should include `npm run ci`, `npm run pack:check`, `npm run publish:dry-run`, or the combined `npm run release:check`.
-- A practical release flow for `v0.2.1` is: update the changelog, run `npm run release:check`, push the versioned commit, then publish a GitHub Release tagged `v0.2.1` so `.github/workflows/publish.yml` can publish that exact revision to npm.
+- A practical release flow for `v0.2.2` is: update the changelog, run `npm run release:check`, push the versioned commit, then publish a GitHub Release tagged `v0.2.2` so `.github/workflows/publish.yml` can publish that exact revision to npm.
 - The key repo files are:
 - [`CI workflow`](https://github.com/GazaliAhmad/causal-order-test/blob/main/.github/workflows/ci.yml)
 - [`Publish workflow`](https://github.com/GazaliAhmad/causal-order-test/blob/main/.github/workflows/publish.yml)
