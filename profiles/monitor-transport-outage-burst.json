@@ -1,0 +1,23 @@
+{
+  "name": "monitor-transport-outage-burst",
+  "description": "Monitor profile for transport blackout and reconnect-burst visibility with modest retry noise and burstier chaotic delivery.",
+  "phaseRates": {
+    "steadyEventsPerSecond": 16,
+    "chaosMultiplier": 1.6,
+    "chaosJitterMin": 0.9,
+    "chaosJitterMax": 1.2
+  },
+  "duplicates": {
+    "steadyChance": 0.0015,
+    "chaoticChance": 0.008
+  },
+  "delays": {
+    "chaotic": {
+      "baseMinMs": 30,
+      "baseMaxMs": 180,
+      "slowSpikeChance": 0.06,
+      "slowSpikeMinMs": 900,
+      "slowSpikeMaxMs": 5000
+    }
+  }
+}

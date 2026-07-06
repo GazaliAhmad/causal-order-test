@@ -1,0 +1,20 @@
+{
+  "name": "monitor-replay-retry-backoff",
+  "description": "Monitor profile for forcing an order outage and then a replay delivery failure so retry backoff and prune-safe backlog handling can be observed.",
+  "phaseRates": {
+    "steadyEventsPerSecond": 12,
+    "chaosMultiplier": 1.4
+  },
+  "delays": {
+    "chaotic": {
+      "baseMinMs": 30,
+      "baseMaxMs": 180,
+      "slowSpikeChance": 0.05,
+      "slowSpikeMinMs": 800,
+      "slowSpikeMaxMs": 5000,
+      "lateSpikeChance": 0.01,
+      "lateSpikeMinMs": 4000,
+      "lateSpikeMaxMs": 12000
+    }
+  }
+}

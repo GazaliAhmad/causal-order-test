@@ -1,0 +1,16 @@
+{
+  "name": "monitor-dedupe-outage",
+  "description": "Monitor profile intended for throttled dedupe-bypass validation with slightly elevated cross-node dependencies and duplicates.",
+  "dependencies": {
+    "steadyCrossNodeChance": 0.3,
+    "chaoticCrossNodeChance": 0.5
+  },
+  "duplicates": {
+    "steadyChance": 0.002,
+    "chaoticChance": 0.012
+  },
+  "phaseRates": {
+    "steadyEventsPerSecond": 15,
+    "chaosMultiplier": 1.5
+  }
+}

@@ -2,36 +2,86 @@
 
 Systems-testing and runtime-validation tooling for the `causal-order` stack.
 
-Status: ready for early use. The package is usable now, but the CLI and library surface may still evolve before `1.0.0`.
+Current npm release: `@causal-order/testing@0.2.6`.
 
-## Relationship to `causal-order`, `@causal-order/dedupe`, and `@causal-order/transport`
+## Install
 
-`@causal-order/testing` is the deployment-style test harness for the `causal-order` ecosystem.
+Baseline stack:
 
-It is meant to exercise the runtime path around:
-
-- `causal-order`: the ordering core
-- `@causal-order/dedupe`: the duplicate-filtering layer in front of the ordering core
-- `@causal-order/transport`: transport implementations exercised through the adapter runtime
-
-In other words, this package is not another processing stage in the pipeline. It is the simulation, fault-injection, and runtime-validation harness used to test how `causal-order` and `@causal-order/dedupe` behave under realistic deployment pressure, and the adapter runtime is specifically intended to exercise `@causal-order/transport` implementations under the same harness.
-
-Conceptually:
-
-```text
-simulated nodes -> @causal-order/transport -> @causal-order/dedupe -> causal-order
-         ^                    ^
-         |                    |
-         +---- @causal-order/testing ----+
-              workload, faults, adapter runtime,
-              summaries, and runtime validation
+```bash
+npm install @causal-order/testing @causal-order/transport @causal-order/dedupe causal-order
 ```
 
-## Quickstart for `@causal-order/transport`
+Monitor-aware stack:
 
-If you want the full `/testing` suite to exercise `@causal-order/transport`, install the packages and run the adapter runtime against the published transport adapter entrypoint.
+```bash
+npm install @causal-order/testing @causal-order/transport @causal-order/monitor better-sqlite3 @causal-order/dedupe causal-order
+```
 
-Make sure you install the latest published `@causal-order/transport` package so the `@causal-order/transport/testing` entrypoint is available.
+Baseline pipeline:
+
+```text
+@causal-order/transport -> @causal-order/dedupe -> causal-order
+```
+
+Monitor-enabled pipeline:
+
+```text
+@causal-order/transport -> @causal-order/monitor -> @causal-order/dedupe -> causal-order
+```
+
+## Quick Start
+
+Run the built-in simulation against the installed stack:
+
+```bash
+causal-order-testing-runtime --duration 5m --time-scale 60 --profile expected-production-3way-mesh
+```
+
+Run the same harness against the published transport adapter:
+
+```bash
+causal-order-testing-adapter-runtime --adapter @causal-order/transport/testing --duration 20m --time-scale 60 --profile expected-production-3way-mesh
+```
+
+Run a monitor-aware scenario:
+
+```bash
+causal-order-testing-adapter-runtime --adapter @causal-order/transport/testing --monitor --duration 20m --time-scale 60 --profile monitor-healthy-rolling-4h --run-name monitor-healthy
+```
+
+Inspect the latest run:
+
+```bash
+causal-order-testing-latest
+causal-order-testing-summary artifacts/runs/<run-folder>
+causal-order-testing-compare artifacts/runs/<older-run> artifacts/runs/<newer-run>
+```
+
+## What This Package Is
+
+`@causal-order/testing` is the deployment-style harness for the `causal-order` ecosystem.
+
+It is meant to exercise:
+
+- `causal-order`: the ordering core
+- `@causal-order/dedupe`: the duplicate-filtering layer
+- `@causal-order/transport`: transport implementations driven through the adapter runtime
+- `@causal-order/monitor`: health-aware buffering and replay between transport ingestion and downstream delivery
+
+It is not another pipeline stage. It is the simulation, fault-injection, runtime-validation, and reporting layer around the installed stack.
+
+## Stack Shape
+
+```text
+simulated nodes -> @causal-order/transport -> @causal-order/monitor -> @causal-order/dedupe -> causal-order
+                   |<-------------------------- @causal-order/testing ----------------------------------->|
+                   |             workload, faults, adapter runtime, summaries, and validation             |
+```
+
+## Transport Quickstart
+
+Use the published `@causal-order/transport/testing` entrypoint when you want the harness to drive the real transport implementation directly.
 
 ```bash
 npm install @causal-order/testing @causal-order/transport @causal-order/dedupe causal-order
@@ -45,11 +95,16 @@ causal-order-testing-latest
 causal-order-testing-summary artifacts/runs/<run-folder>
 ```
 
-This path is meant for consumers who want to validate the real WebSocket + JSON transport implementation under the `/testing` suite without writing custom harness glue.
+This is the npm-facing path for validating the published WebSocket + JSON transport implementation without writing custom harness glue.
 
-As of `v0.2.1`, the summary and compare tools are dedupe-aware for adapter runs. When duplicate traffic is injected and then correctly suppressed by the dedupe layer, the reporting now uses the accepted and dropped counters instead of treating the raw delivery surplus as duplicate leakage.
+The published reporting layer includes:
 
-As of `v0.2.2`, the summary and compare tools also understand the wall-clock artifact shape produced by `@causal-order/transport` under `artifacts/transport-runs/`. That means the published CLI can now read both:
+- dedupe-aware adapter-run verdicts based on accepted, dropped, and ordered counters
+- wall-clock transport artifacts produced by `@causal-order/transport` under `artifacts/transport-runs/`
+- monitor-aware outage artifacts from `@causal-order/monitor`, including replay posture, recovery transitions, and side-by-side outage comparison signals
+- failed replay sessions and retry-backoff visibility through the dedicated monitor replay retry scenario
+
+The same CLI can read both:
 
 - `/testing` adapter-runtime artifacts under `artifacts/runs/`
 - `/transport` wall-clock artifacts under `artifacts/transport-runs/`
@@ -59,6 +114,37 @@ If you want a cleaner transport sanity run before moving to the more realistic s
 ```bash
 causal-order-testing-adapter-runtime --adapter @causal-order/transport/testing --duration 10m --time-scale 60 --node-ids edge-a,edge-b,edge-c,edge-d,edge-e,edge-f,edge-g,edge-h --profile transport-sanity-mesh --run-name transport-sanity-8node-10m
 ```
+
+## Monitor Quickstart
+
+`@causal-order/monitor` can be exercised through the same adapter runtime by enabling monitor mode.
+
+```bash
+npm install @causal-order/testing @causal-order/transport @causal-order/monitor better-sqlite3 @causal-order/dedupe causal-order
+```
+
+Run a monitor-aware transport scenario against the published transport adapter entrypoint:
+
+```bash
+causal-order-testing-adapter-runtime --adapter @causal-order/transport/testing --monitor --duration 20m --time-scale 60 --profile monitor-healthy-rolling-4h --run-name monitor-healthy
+```
+
+For outage and recovery passes, use one of the monitor profiles:
+
+```bash
+causal-order-testing-adapter-runtime --adapter @causal-order/transport/testing --monitor --duration 20m --time-scale 60 --profile monitor-transport-outage-burst --run-name monitor-transport-outage
+causal-order-testing-adapter-runtime --adapter @causal-order/transport/testing --monitor --duration 20m --time-scale 60 --profile monitor-replay-retry-backoff --run-name monitor-replay-retry
+```
+
+Then inspect the latest run with the same reporting commands:
+
+```bash
+causal-order-testing-latest
+causal-order-testing-summary artifacts/runs/<run-folder>
+causal-order-testing-compare artifacts/runs/<older-run> artifacts/runs/<newer-run>
+```
+
+Monitor-enabled runs can emit monitor-specific artifacts such as `monitor-heartbeats.ndjson`, `monitor-health.ndjson`, `monitor-replay.ndjson`, and `monitor-summary.json`.
 
 ## What It Does
 
@@ -71,40 +157,15 @@ This package gives you a deployment-style harness for stressing the `causal-orde
 - rejoin-aware recovery pacing
 - run artifact generation and summary tooling
 
-## Install
-
-From npm as a user of the package:
-
-```bash
-npm install @causal-order/testing @causal-order/transport @causal-order/dedupe causal-order
-```
-
-The package expects the full stack to be installed by the consumer: `@causal-order/transport -> @causal-order/dedupe -> causal-order`.
-
-## Quick Start
-
-Run a short deployment-style simulation against the installed stack:
-
-```bash
-causal-order-testing-runtime --duration 5m --time-scale 60 --profile expected-production-3way-mesh
-```
-
-Run the same workload against a custom transport adapter:
+If you want to use your own transport implementation instead of `@causal-order/transport/testing`, point the adapter runtime at your module:
 
 ```bash
 causal-order-testing-adapter-runtime --adapter ./dist/my-harness-adapter.js --duration 5m --time-scale 60 --profile expected-production-3way-mesh
 ```
 
-Then inspect the latest run:
-
-```bash
-causal-order-testing-latest
-causal-order-testing-summary artifacts/runs/<run-folder>
-```
-
 The package writes run artifacts under `artifacts/runs/` in the caller's working directory by default.
 
-If you are inspecting a wall-clock transport run produced by the `@causal-order/transport` repo harness instead, point the same summary and compare commands at the run folder under `artifacts/transport-runs/`:
+If you are inspecting a wall-clock transport run under `artifacts/transport-runs/`, point the same summary and compare commands at that run folder:
 
 ```bash
 causal-order-testing-summary artifacts/transport-runs/<run-folder>
@@ -259,27 +320,12 @@ That means an adapter should be thin glue around a transport implementation, not
 
 Use it when you want the `/testing` suite to drive the real transport implementation directly instead of writing a custom adapter. See the transport quickstart above for the install and runtime command.
 
-## Applying It
-
-Use the baseline runtime when you want to stress the installed stack with bundled workload profiles and fault injection.
-
-Use the rejoin runtime when you want to simulate dark nodes, recovery windows, and rejoin pacing.
-
-Use the adapter runtime when you already have a transport implementation and want to validate it under the same harness with a custom adapter.
-
-Use the published `@causal-order/transport/testing` entrypoint when you specifically want the `/testing` suite to exercise `@causal-order/transport` directly.
-
-Use `transport-sanity-mesh` when you want a low-noise sanity pass for transport behavior before moving to `typical-real-world-mesh` or the more aggressive production-like profiles.
-
-Use the same summary and compare CLIs for `/transport` wall-clock artifacts when you want the published `@causal-order/testing` reporting layer to read long-run transport validation output directly.
-
-For repository-specific development and release workflow details, see [`CONTRIBUTING.md`](https://github.com/GazaliAhmad/causal-order-test/blob/main/CONTRIBUTING.md).
-
 ## Notes
 
 - Built-in workload profiles now resolve relative to the installed package instead of the caller's working directory.
 - The harness now loads the dedupe and ordering path through a pipeline-provider boundary, with the published `causal-order` and `@causal-order/dedupe` packages used by the default provider.
-- This extraction keeps the runtime harness and summary utilities together, but it does not include the original contract tests from the source repo.
 - Default run artifacts still land under `artifacts/runs/` in the caller's working directory.
-- `v0.2.1` tightens summary and comparison reporting so adapter-run verdicts follow the real accepted, dropped, and ordered counters more closely.
-- `v0.2.2` extends that reporting layer so the same published CLI can also read `/transport` wall-clock artifacts under `artifacts/transport-runs/`.
+- The published summary and compare commands are dedupe-aware for adapter runs and also read `/transport` wall-clock artifacts under `artifacts/transport-runs/`.
+- Monitor-enabled adapter runs expose replay phases, recovery transitions, failed replay sessions, and retry-horizon evidence without manual NDJSON inspection.
+
+For repository development details, see [`CONTRIBUTING.md`](https://github.com/GazaliAhmad/causal-order-test/blob/main/CONTRIBUTING.md).

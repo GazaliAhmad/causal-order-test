@@ -42,6 +42,27 @@ interface RunMetrics {
   droppedDuplicates: number;
   currentCacheSize: number;
   peakDedupeCacheSize: number;
+  hasMonitorTelemetry: boolean;
+  monitorScenarioId: string | null;
+  monitorBufferedEvents: number;
+  monitorForwardedToDedupe: number;
+  monitorForwardedToOrder: number;
+  monitorPendingRows: number;
+  monitorSawNormalFlow: boolean;
+  monitorSawDedupeBypass: boolean;
+  monitorSawOrderBufferOnly: boolean;
+  monitorSawReplayThroughDedupe: boolean;
+  monitorEndedDrained: boolean;
+  monitorReplayPath: string[];
+  monitorReplaySessionsStarted: number;
+  monitorReplaySessionsCompleted: number;
+  monitorReplaySessionsFailed: number;
+  monitorLatestFailedNextRetryAt: string | null;
+  monitorTransitionSummary: string[];
+  monitorRetryWaitingRows: number;
+  monitorReplayNextRetryAt: string | null;
+  monitorReplayConsecutiveFailureCount: number;
+  monitorReplayFailureInjected: boolean;
 }
 
 function main(): void {
@@ -141,7 +162,13 @@ async function loadRunMetrics(summaryPath: string): Promise<RunMetrics> {
   ]);
   const dedupe = summary.dedupe ?? {};
   const config = summary.config ?? {};
+  const monitor = summary.monitor ?? {};
   const normalized = normalizeSummary(summary);
+  const monitorHealth = await loadNdjson(resolve(runDir, "monitor-health.ndjson"));
+  const monitorReplay = await loadNdjson(resolve(runDir, "monitor-replay.ndjson"));
+  const monitorAnalysis = deriveMonitorAnalysis(monitor);
+  const monitorReplayLifecycle = summarizeReplayLifecycle(monitorReplay);
+  const monitorTransitionSummary = summarizeScenarioTransitions(monitorHealth);
   const delivered = normalized.delivered;
   const generated = normalized.generated;
   const ordered = normalized.ordered;
@@ -242,6 +269,44 @@ async function loadRunMetrics(summaryPath: string): Promise<RunMetrics> {
     droppedDuplicates,
     currentCacheSize: normalized.currentCacheSize,
     peakDedupeCacheSize,
+    hasMonitorTelemetry: Boolean(monitor?.enabled),
+    monitorScenarioId:
+      typeof monitor?.scenarioId === "string" ? monitor.scenarioId : null,
+    monitorBufferedEvents: Number(monitor?.bufferedEvents ?? 0),
+    monitorForwardedToDedupe: Number(monitor?.forwardedToDedupe ?? 0),
+    monitorForwardedToOrder: Number(monitor?.forwardedToOrder ?? 0),
+    monitorPendingRows: Number(
+      monitor?.pendingRows ?? monitor?.lastSnapshot?.reservoir?.totalPendingRows ?? 0,
+    ),
+    monitorSawNormalFlow: monitorAnalysis.sawNormalFlow,
+    monitorSawDedupeBypass: monitorAnalysis.sawDedupeBypass,
+    monitorSawOrderBufferOnly: monitorAnalysis.sawOrderBufferOnly,
+    monitorSawReplayThroughDedupe: monitorAnalysis.sawReplayThroughDedupe,
+    monitorEndedDrained: monitorAnalysis.endedDrained,
+    monitorReplayPath: monitorReplayLifecycle.path,
+    monitorReplaySessionsStarted: monitorReplayLifecycle.startedSessions,
+    monitorReplaySessionsCompleted: monitorReplayLifecycle.completedSessions,
+    monitorReplaySessionsFailed: monitorReplayLifecycle.failedSessions,
+    monitorLatestFailedNextRetryAt:
+      monitorReplayLifecycle.latestFailedNextRetryAt === null ||
+      monitorReplayLifecycle.latestFailedNextRetryAt === undefined
+        ? null
+        : String(monitorReplayLifecycle.latestFailedNextRetryAt),
+    monitorTransitionSummary,
+    monitorRetryWaitingRows: Number(
+      monitorAnalysis.retryWaitingRows ??
+        monitor?.lastSnapshot?.reservoir?.retryWaitingRows ??
+        0,
+    ),
+    monitorReplayNextRetryAt:
+      monitorAnalysis.replayNextRetryAt === null ||
+      monitorAnalysis.replayNextRetryAt === undefined
+        ? null
+        : String(monitorAnalysis.replayNextRetryAt),
+    monitorReplayConsecutiveFailureCount: Number(
+      monitorAnalysis.replayConsecutiveFailureCount ?? 0,
+    ),
+    monitorReplayFailureInjected: Boolean(monitorAnalysis.replayFailureInjected),
   };
 }
 
@@ -460,6 +525,33 @@ function buildComparisonReport(left: RunMetrics, right: RunMetrics): string {
     `Dedupe validation: ${formatDedupeValidation(left)} -> ${formatDedupeValidation(right)}`,
   );
 
+  if (left.hasMonitorTelemetry || right.hasMonitorTelemetry) {
+    lines.push(
+      `Monitor scenario: ${formatMonitorScenario(left)} -> ${formatMonitorScenario(right)}`,
+    );
+    lines.push(
+      `Monitor buffered: ${left.monitorBufferedEvents} -> ${right.monitorBufferedEvents} | delta=${formatDeltaNumber(right.monitorBufferedEvents - left.monitorBufferedEvents)}`,
+    );
+    lines.push(
+      `Monitor route-to-dedupe: ${left.monitorForwardedToDedupe} -> ${right.monitorForwardedToDedupe} | route-to-order: ${left.monitorForwardedToOrder} -> ${right.monitorForwardedToOrder}`,
+    );
+    lines.push(
+      `Monitor posture: ${formatMonitorPosture(left)} -> ${formatMonitorPosture(right)}`,
+    );
+    lines.push(
+      `Monitor replay: ${formatMonitorReplay(left)} -> ${formatMonitorReplay(right)}`,
+    );
+    lines.push(
+      `Monitor retry: waiting=${left.monitorRetryWaitingRows} -> ${right.monitorRetryWaitingRows} | failures=${left.monitorReplayConsecutiveFailureCount} -> ${right.monitorReplayConsecutiveFailureCount} | injected=${formatYesNo(left.monitorReplayFailureInjected)} -> ${formatYesNo(right.monitorReplayFailureInjected)}`,
+    );
+    lines.push(
+      `Monitor replay failures: sessions=${left.monitorReplaySessionsFailed} -> ${right.monitorReplaySessionsFailed} | latestNextRetryAt=${formatNullable(left.monitorLatestFailedNextRetryAt)} -> ${formatNullable(right.monitorLatestFailedNextRetryAt)}`,
+    );
+    lines.push(
+      `Monitor transitions: ${formatMonitorTransitions(left)} -> ${formatMonitorTransitions(right)}`,
+    );
+  }
+
   if (left.peakRssMb !== null || right.peakRssMb !== null) {
     lines.push(
       `Peak RSS: ${formatMaybeMb(left.peakRssMb)} -> ${formatMaybeMb(right.peakRssMb)} | delta=${formatDeltaMb(deltaMaybe(left.peakRssMb, right.peakRssMb))}`,
@@ -528,6 +620,34 @@ function buildReading(left: RunMetrics, right: RunMetrics): string[] {
     notes.push("backlog pressure eased in the newer run");
   } else if (right.maxQueue > left.maxQueue) {
     notes.push("backlog pressure increased in the newer run");
+  }
+
+  if (left.hasMonitorTelemetry || right.hasMonitorTelemetry) {
+    if (!left.hasMonitorTelemetry && right.hasMonitorTelemetry) {
+      notes.push("the newer run includes monitor telemetry, so recovery posture is more directly inspectable");
+    } else if (left.hasMonitorTelemetry && !right.hasMonitorTelemetry) {
+      notes.push("the newer run does not include monitor telemetry, so recovery posture cannot be compared directly");
+    } else {
+      if (!left.monitorEndedDrained && right.monitorEndedDrained) {
+        notes.push("the newer run finished with a drained monitor reservoir, which is a meaningful recovery improvement");
+      } else if (left.monitorEndedDrained && !right.monitorEndedDrained) {
+        notes.push("the newer run finished with monitor backlog still pending, which is a recovery regression");
+      }
+
+      if (left.monitorReplaySessionsCompleted !== right.monitorReplaySessionsCompleted) {
+        notes.push(
+          `replay session count changed from ${left.monitorReplaySessionsCompleted} to ${right.monitorReplaySessionsCompleted}, which may reflect different batching or recovery churn`,
+        );
+      }
+
+      if (!left.monitorSawOrderBufferOnly && right.monitorSawOrderBufferOnly) {
+        notes.push("the newer run exercised order-buffer-only outage behavior where the older run did not");
+      }
+
+      if (left.monitorSawDedupeBypass !== right.monitorSawDedupeBypass) {
+        notes.push("dedupe-bypass participation changed between the two runs");
+      }
+    }
   }
 
   if (right.lateRatio > left.lateRatio && right.maxQueue <= left.maxQueue && right.errors === 0) {
@@ -698,6 +818,179 @@ function formatWindow(run: RunMetrics): string {
 
 function formatMaybeSeconds(value: number | null): string {
   return value === null ? "n/a" : `${value}s`;
+}
+
+function deriveMonitorAnalysis(monitor: JsonRecord): {
+  sawNormalFlow: boolean;
+  sawDedupeBypass: boolean;
+  sawOrderBufferOnly: boolean;
+  sawReplayThroughDedupe: boolean;
+  endedDrained: boolean;
+  retryWaitingRows: number;
+  replayNextRetryAt: unknown;
+  replayConsecutiveFailureCount: number;
+  replayFailureInjected: boolean;
+} {
+  const analysis = monitor.analysis ?? {};
+  const routingModes = monitor.routingModes ?? {};
+  const deliveryModes = monitor.deliveryModes ?? {};
+  const pendingRows = Number(
+    monitor.pendingRows ?? monitor.lastSnapshot?.reservoir?.totalPendingRows ?? 0,
+  );
+  const retryWaitingRows = Number(
+    monitor.retryWaitingRows ?? monitor.lastSnapshot?.reservoir?.retryWaitingRows ?? 0,
+  );
+
+  return {
+    sawNormalFlow:
+      Boolean(analysis.sawNormalFlow) || Number(routingModes.normal ?? 0) > 0,
+    sawDedupeBypass:
+      Boolean(analysis.sawDedupeBypass) ||
+      Number(routingModes.dedupe_bypass_throttled ?? 0) > 0 ||
+      Number(deliveryModes.dedupe_bypass_throttled ?? 0) > 0 ||
+      Number(monitor.forwardedToOrder ?? 0) > 0,
+    sawOrderBufferOnly:
+      Boolean(analysis.sawOrderBufferOnly) ||
+      Number(routingModes.order_buffer_only ?? 0) > 0,
+    sawReplayThroughDedupe:
+      Boolean(analysis.sawReplayThroughDedupe) ||
+      Number(routingModes.replay_through_dedupe ?? 0) > 0,
+    endedDrained: Boolean(analysis.endedDrained) || pendingRows === 0,
+    retryWaitingRows,
+    replayNextRetryAt:
+      analysis.replayNextRetryAt ??
+      monitor.replayNextRetryAt ??
+      monitor.lastReplaySnapshot?.nextRetryAt ??
+      null,
+    replayConsecutiveFailureCount: Number(
+      analysis.replayConsecutiveFailureCount ??
+        monitor.replayConsecutiveFailureCount ??
+        monitor.lastReplaySnapshot?.consecutiveFailureCount ??
+        0,
+    ),
+    replayFailureInjected: Boolean(
+      analysis.replayFailureInjected ?? monitor.replayFailureInjected,
+    ),
+  };
+}
+
+function summarizeReplayLifecycle(rows: JsonRecord[]): {
+  path: string[];
+  startedSessions: number;
+  completedSessions: number;
+  failedSessions: number;
+  latestFailedNextRetryAt: unknown;
+} {
+  const path: string[] = [];
+  let previousState: string | null = null;
+  let startedSessions = 0;
+  let completedSessions = 0;
+  let failedSessions = 0;
+  let latestFailedNextRetryAt: unknown = null;
+
+  for (const row of rows) {
+    const state = row.snapshot?.state;
+    if (typeof state !== "string") {
+      continue;
+    }
+
+    if (state !== previousState) {
+      if (!path.includes(state)) {
+        path.push(state);
+      }
+      if (state === "running") {
+        startedSessions += 1;
+      }
+      if (state === "completed") {
+        completedSessions += 1;
+      }
+      if (state === "failed") {
+        failedSessions += 1;
+        latestFailedNextRetryAt = row.snapshot?.nextRetryAt ?? latestFailedNextRetryAt;
+      }
+      previousState = state;
+    }
+  }
+
+  return {
+    path,
+    startedSessions,
+    completedSessions,
+    failedSessions,
+    latestFailedNextRetryAt,
+  };
+}
+
+function summarizeScenarioTransitions(rows: JsonRecord[]): string[] {
+  const byComponent = new Map<string, string[]>();
+
+  for (const row of rows) {
+    if (row.event !== "scenario_transition") {
+      continue;
+    }
+
+    const component = typeof row.component === "string" ? row.component : null;
+    const state = typeof row.state === "string" ? row.state : null;
+    if (!component || !state) {
+      continue;
+    }
+
+    const sequence = byComponent.get(component) ?? [];
+    if (sequence.at(-1) !== state) {
+      sequence.push(state);
+    }
+    byComponent.set(component, sequence);
+  }
+
+  return [...byComponent.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([component, sequence]) => `${component}=${sequence.join(" -> ")}`);
+}
+
+function formatMonitorScenario(run: RunMetrics): string {
+  return run.hasMonitorTelemetry ? run.monitorScenarioId ?? "enabled" : "n/a";
+}
+
+function formatMonitorPosture(run: RunMetrics): string {
+  if (!run.hasMonitorTelemetry) {
+    return "n/a";
+  }
+
+  return [
+    `normal=${formatYesNo(run.monitorSawNormalFlow)}`,
+    `dedupe_bypass=${formatYesNo(run.monitorSawDedupeBypass)}`,
+    `order_buffer=${formatYesNo(run.monitorSawOrderBufferOnly)}`,
+    `replay=${formatYesNo(run.monitorSawReplayThroughDedupe)}`,
+    `drained=${formatYesNo(run.monitorEndedDrained)}`,
+    `pending=${run.monitorPendingRows}`,
+  ].join(" | ");
+}
+
+function formatMonitorReplay(run: RunMetrics): string {
+  if (!run.hasMonitorTelemetry) {
+    return "n/a";
+  }
+
+  const path = run.monitorReplayPath.length > 0 ? run.monitorReplayPath.join(" -> ") : "none";
+  return `${path} | sessions=${run.monitorReplaySessionsCompleted}/${run.monitorReplaySessionsStarted}`;
+}
+
+function formatMonitorTransitions(run: RunMetrics): string {
+  if (!run.hasMonitorTelemetry) {
+    return "n/a";
+  }
+
+  return run.monitorTransitionSummary.length > 0
+    ? run.monitorTransitionSummary.join(" | ")
+    : "none";
+}
+
+function formatNullable(value: string | null): string {
+  return value ?? "n/a";
+}
+
+function formatYesNo(value: boolean): string {
+  return value ? "yes" : "no";
 }
 
 function formatDedupeValidation(run: RunMetrics): string {

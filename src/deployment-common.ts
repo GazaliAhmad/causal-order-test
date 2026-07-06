@@ -73,6 +73,10 @@ export interface RuntimeArtifacts {
   anomalyPath: string;
   duplicateLeakPath: string;
   lifecyclePath: string;
+  monitorHeartbeatPath: string;
+  monitorHealthPath: string;
+  monitorReplayPath: string;
+  monitorSummaryPath: string;
   configPath: string;
   orchestratorLogPath: string;
   collectorStdoutPath: string;
@@ -125,6 +129,17 @@ export interface RuntimeDedupeConfig {
   [key: string]: unknown;
 }
 
+export interface RuntimeMonitorConfig {
+  enabled: boolean;
+  moduleSpecifier: string | null;
+  databasePath: string | null;
+  rollingBufferWindowMs: bigint;
+  fullOutageMaxWindowMs: bigint;
+  pruneIntervalMs: bigint;
+  replayBatchSize: number;
+  scenarioId: string | null;
+}
+
 export interface HintEvent {
   id: string;
   nodeId: string;
@@ -160,6 +175,7 @@ export interface RuntimeConfig {
   workloadProfile: WorkloadProfile;
   profileSource: string | null;
   pipelineModule?: string | null;
+  monitorConfig: RuntimeMonitorConfig;
   wallStartMs?: number;
   artifacts?: RuntimeArtifacts;
 }
@@ -247,6 +263,14 @@ export const DEFAULTS = {
   profile: DEFAULT_WORKLOAD_PROFILE.name,
   profileFile: null as string | null,
   pipelineModule: null as string | null,
+  monitorEnabled: false,
+  monitorModule: "@causal-order/monitor",
+  monitorDatabasePath: null as string | null,
+  monitorRollingBufferWindowMs: parseDurationToMs("4h"),
+  monitorFullOutageMaxWindowMs: parseDurationToMs("6h"),
+  monitorPruneIntervalMs: parseDurationToMs("1m"),
+  monitorReplayBatchSize: 50,
+  monitorScenario: null as string | null,
   darkNodeIds: [] as string[],
   darkIntervalMs: parseDurationToMs("25m"),
   darkDurationMs: parseDurationToMs("4m"),
@@ -293,6 +317,11 @@ Options:
   --output-dir <path>          Base directory for run artifacts. Default: artifacts/runs
   --run-name <value>           Optional label appended to the run folder name
   --pipeline <specifier>       Package name, subpath, or file path that supplies clock/dedupe/ordering adapters
+  --monitor                    Enable monitor-aware routing and artifact capture when the pipeline supports it
+  --monitor-module <specifier> Package name, subpath, or file path that supplies the monitor runtime. Default: @causal-order/monitor
+  --monitor-db <path>          Optional SQLite path for the monitor reservoir. Default: in-memory
+  --monitor-replay-batch <n>   Replay batch size used by the monitor adapter. Default: 50
+  --monitor-scenario <value>   Optional monitor scenario label recorded into artifacts and summaries
   --profile <value>            Built-in or local profile name from profiles/. Default: balanced-default
   --profile-file <path>        Explicit workload profile JSON file
   --sample-limit <n>           Number of anomaly/correction samples to retain. Default: 20
@@ -362,6 +391,22 @@ export function buildConfig(argv: string[]): RuntimeConfig | { help: true } {
     faultInjection,
     workloadProfile: alignedWorkloadProfile,
     pipelineModule: parsed.pipelineModule ?? DEFAULTS.pipelineModule,
+    monitorConfig: {
+      enabled: parsed.monitorEnabled ?? DEFAULTS.monitorEnabled,
+      moduleSpecifier: parsed.monitorModule ?? DEFAULTS.monitorModule,
+      databasePath: parsed.monitorDatabasePath ?? DEFAULTS.monitorDatabasePath,
+      rollingBufferWindowMs:
+        parsed.monitorRollingBufferWindowMs ??
+        DEFAULTS.monitorRollingBufferWindowMs,
+      fullOutageMaxWindowMs:
+        parsed.monitorFullOutageMaxWindowMs ??
+        DEFAULTS.monitorFullOutageMaxWindowMs,
+      pruneIntervalMs:
+        parsed.monitorPruneIntervalMs ?? DEFAULTS.monitorPruneIntervalMs,
+      replayBatchSize:
+        parsed.monitorReplayBatchSize ?? DEFAULTS.monitorReplayBatchSize,
+      scenarioId: parsed.monitorScenario ?? DEFAULTS.monitorScenario,
+    },
     profileSource: parsed.profileFile
       ? resolve(parsed.profileFile)
       : parsed.profile && parsed.profile !== DEFAULT_WORKLOAD_PROFILE.name
@@ -518,6 +563,28 @@ function parseArgs(argv: string[]) {
         break;
       case "--pipeline":
         result.pipelineModule = requireValue(rawKey, value);
+        index += inlineValue === undefined ? 1 : 0;
+        break;
+      case "--monitor":
+        result.monitorEnabled = true;
+        break;
+      case "--monitor-module":
+        result.monitorModule = requireValue(rawKey, value);
+        index += inlineValue === undefined ? 1 : 0;
+        break;
+      case "--monitor-db":
+        result.monitorDatabasePath = requireValue(rawKey, value);
+        index += inlineValue === undefined ? 1 : 0;
+        break;
+      case "--monitor-replay-batch":
+        result.monitorReplayBatchSize = parsePositiveInteger(
+          requireValue(rawKey, value),
+          rawKey,
+        );
+        index += inlineValue === undefined ? 1 : 0;
+        break;
+      case "--monitor-scenario":
+        result.monitorScenario = requireValue(rawKey, value);
         index += inlineValue === undefined ? 1 : 0;
         break;
       case "--profile":
@@ -855,6 +922,10 @@ export function buildRunArtifacts(
     anomalyPath: resolve(runDir, "anomalies.ndjson"),
     duplicateLeakPath: resolve(runDir, "duplicate-leaks.ndjson"),
     lifecyclePath: resolve(runDir, "lifecycle.ndjson"),
+    monitorHeartbeatPath: resolve(runDir, "monitor-heartbeats.ndjson"),
+    monitorHealthPath: resolve(runDir, "monitor-health.ndjson"),
+    monitorReplayPath: resolve(runDir, "monitor-replay.ndjson"),
+    monitorSummaryPath: resolve(runDir, "monitor-summary.json"),
     configPath: resolve(runDir, "run-config.json"),
     orchestratorLogPath: resolve(runDir, "orchestrator.log"),
     collectorStdoutPath: resolve(runDir, "collector.stdout.log"),
@@ -871,6 +942,13 @@ export function serializeConfig(config: RuntimeConfig): Record<string, unknown> 
     maxLateArrivalMs: config.maxLateArrivalMs.toString(),
     maxTailDrainMs: config.maxTailDrainMs.toString(),
     reportEveryMs: config.reportEveryMs.toString(),
+    monitorConfig: {
+      ...config.monitorConfig,
+      rollingBufferWindowMs: config.monitorConfig.rollingBufferWindowMs.toString(),
+      fullOutageMaxWindowMs:
+        config.monitorConfig.fullOutageMaxWindowMs.toString(),
+      pruneIntervalMs: config.monitorConfig.pruneIntervalMs.toString(),
+    },
     faultInjection: {
       ...config.faultInjection,
       darkIntervalMs: config.faultInjection.darkIntervalMs.toString(),
@@ -893,6 +971,27 @@ export function deserializeConfig(serialized: Record<string, any>): RuntimeConfi
     maxLateArrivalMs: BigInt(serialized.maxLateArrivalMs),
     maxTailDrainMs: BigInt(serialized.maxTailDrainMs),
     reportEveryMs: BigInt(serialized.reportEveryMs),
+    monitorConfig: {
+      ...serialized.monitorConfig,
+      enabled: Boolean(serialized.monitorConfig?.enabled),
+      moduleSpecifier: serialized.monitorConfig?.moduleSpecifier ?? null,
+      databasePath: serialized.monitorConfig?.databasePath ?? null,
+      rollingBufferWindowMs: BigInt(
+        serialized.monitorConfig?.rollingBufferWindowMs ?? DEFAULTS.monitorRollingBufferWindowMs,
+      ),
+      fullOutageMaxWindowMs: BigInt(
+        serialized.monitorConfig?.fullOutageMaxWindowMs ??
+          DEFAULTS.monitorFullOutageMaxWindowMs,
+      ),
+      pruneIntervalMs: BigInt(
+        serialized.monitorConfig?.pruneIntervalMs ?? DEFAULTS.monitorPruneIntervalMs,
+      ),
+      replayBatchSize: Number(
+        serialized.monitorConfig?.replayBatchSize ??
+          DEFAULTS.monitorReplayBatchSize,
+      ),
+      scenarioId: serialized.monitorConfig?.scenarioId ?? null,
+    },
     faultInjection: {
       ...serialized.faultInjection,
       darkIntervalMs: BigInt(serialized.faultInjection.darkIntervalMs),

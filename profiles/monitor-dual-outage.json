@@ -1,0 +1,24 @@
+{
+  "name": "monitor-dual-outage",
+  "description": "Monitor profile for dual-outage retention and bounded backlog validation under heavier chaotic pressure.",
+  "phaseRates": {
+    "steadyEventsPerSecond": 18,
+    "chaosMultiplier": 1.9,
+    "chaosJitterMin": 0.88,
+    "chaosJitterMax": 1.22
+  },
+  "duplicates": {
+    "steadyChance": 0.002,
+    "chaoticChance": 0.015
+  },
+  "delays": {
+    "chaotic": {
+      "slowSpikeChance": 0.1,
+      "slowSpikeMinMs": 1500,
+      "slowSpikeMaxMs": 9000,
+      "lateSpikeChance": 0.018,
+      "lateSpikeMinMs": 10000,
+      "lateSpikeMaxMs": 30000
+    }
+  }
+}

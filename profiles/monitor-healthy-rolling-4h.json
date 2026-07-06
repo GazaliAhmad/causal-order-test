@@ -1,0 +1,23 @@
+{
+  "name": "monitor-healthy-rolling-4h",
+  "description": "Monitor baseline profile for steady healthy buffering and rolling retention checks with moderate cross-node pressure.",
+  "phaseRates": {
+    "steadyEventsPerSecond": 14,
+    "chaosMultiplier": 1.2,
+    "chaosJitterMin": 0.95,
+    "chaosJitterMax": 1.05
+  },
+  "duplicates": {
+    "steadyChance": 0.001,
+    "chaoticChance": 0.004
+  },
+  "delays": {
+    "steady": {
+      "baseMinMs": 12,
+      "baseMaxMs": 70,
+      "spikeChance": 0.01,
+      "spikeMinMs": 120,
+      "spikeMaxMs": 350
+    }
+  }
+}

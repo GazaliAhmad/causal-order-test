@@ -19,10 +19,12 @@ import {
   type RuntimeConfig,
   type SimulationEvent,
 } from "./deployment-common.js";
+import { createMonitorOutageController } from "./monitor-faults.js";
 import { loadHarnessPipeline } from "./pipeline-loader.js";
 import type {
   HarnessClockAdapter,
   HarnessDedupeAdapter,
+  HarnessMonitorAdapter,
 } from "./pipeline-types.js";
 import type {
   HarnessAdapter,
@@ -30,6 +32,12 @@ import type {
 } from "./adapter-types.js";
 
 type JsonRecord = Record<string, any>;
+
+function stringifyJson(value: unknown): string {
+  return JSON.stringify(value, (_key, currentValue) =>
+    typeof currentValue === "bigint" ? currentValue.toString() : currentValue,
+  );
+}
 
 type RuntimeConfigWithArtifacts = RuntimeConfig & {
   wallStartMs: number;
@@ -175,6 +183,120 @@ async function main(): Promise<void> {
     nowProvider: () => clock.simulationNowMs(),
   });
   const summary = createSummary(runtimeConfig, adapterModule);
+  const shouldFailNextReplayDelivery =
+    runtimeConfig.monitorConfig.enabled &&
+    runtimeConfig.monitorConfig.scenarioId === "monitor-replay-retry-backoff";
+  let replayFailureInjected = false;
+  const enqueueOrderedEvent = (event: SimulationEvent) => {
+    eventQueue.push(event);
+  };
+  const pushThroughDedupe = (event: SimulationEvent) => {
+    const ingestedAt = event.ingestedAt ?? clock.simulationNowMs();
+    const accepted = dedupeGate.filter({
+      ...event,
+      ingestedAt,
+    } as any);
+    if (!accepted) {
+      return false;
+    }
+
+    enqueueOrderedEvent({
+      ...event,
+      ingestedAt,
+    });
+    return true;
+  };
+  let monitorAdapter: HarnessMonitorAdapter | null = null;
+
+  if (runtimeConfig.monitorConfig.enabled) {
+    if (typeof pipeline.createMonitorAdapter !== "function") {
+      throw new Error(
+        "The selected pipeline does not implement createMonitorAdapter(), but monitor mode was enabled.",
+      );
+    }
+
+    monitorAdapter = await pipeline.createMonitorAdapter({
+      runtimeConfig,
+      nowProvider: () => clock.simulationNowMs(),
+      deliverToDedupe: (event, context) => {
+        if (
+          shouldFailNextReplayDelivery &&
+          context?.replay === true &&
+          !replayFailureInjected
+        ) {
+          replayFailureInjected = true;
+          summary.monitor.replayFailureInjected = true;
+          appendMonitorReplay(runtimeConfig, clock, {
+            kind: "replay_delivery_failure_injected",
+            eventId: event.id,
+            rowId: context?.rowId ?? null,
+          });
+          throw new Error("simulated replay delivery failure for retry-backoff validation");
+        }
+        summary.monitor.forwardedToDedupe += 1;
+        pushThroughDedupe(event);
+      },
+      deliverToOrder: (event) => {
+        summary.monitor.forwardedToOrder += 1;
+        enqueueOrderedEvent({
+          ...event,
+          ingestedAt: event.ingestedAt ?? clock.simulationNowMs(),
+        });
+      },
+      onBuffered: (event, context) => {
+        summary.monitor.bufferedEvents += 1;
+        appendMonitorHealth(runtimeConfig, clock, "buffered", {
+          eventId: event.id,
+          nodeId: event.nodeId,
+          decision: context,
+        });
+      },
+      onDecision: (event, context) => {
+        countInto(
+          summary.monitor.routingModes,
+          String(context.routingMode ?? "unknown"),
+        );
+        countInto(
+          summary.monitor.deliveryModes,
+          String(context.deliveryMode ?? "unknown"),
+        );
+        appendMonitorHealth(runtimeConfig, clock, "decision", {
+          eventId: event.id,
+          nodeId: event.nodeId,
+          decision: context,
+        });
+      },
+      onReplayStateChange: (snapshot) => {
+        summary.monitor.replayState = String(snapshot.state ?? "unknown");
+        summary.monitor.lastReplaySnapshot = snapshot;
+        appendMonitorReplay(runtimeConfig, clock, {
+          kind: "replay_state",
+          snapshot,
+        });
+      },
+    });
+    summary.monitor.enabled = true;
+    summary.monitor.moduleSpecifier =
+      runtimeConfig.monitorConfig.moduleSpecifier ?? null;
+    summary.monitor.scenarioId = runtimeConfig.monitorConfig.scenarioId ?? null;
+  }
+  const monitorOutageController = createMonitorOutageController({
+    elapsedMs: () => clock.simulationNowMs() - clock.simulatedStartMs,
+    monitorAdapter,
+    monitorConfig: runtimeConfig.monitorConfig,
+    durationMs: runtimeConfig.durationMs,
+    steadyForMs: runtimeConfig.steadyForMs,
+    now: () => clock.simulationNowMs(),
+    onTransition: (component, state, snapshot, elapsedMs) => {
+      appendMonitorHealth(runtimeConfig, clock, "scenario_transition", {
+        component,
+        state,
+        scenarioId: runtimeConfig.monitorConfig.scenarioId,
+        scenarioLabel: snapshot.label,
+        elapsedMs: elapsedMs.toString(),
+      });
+    },
+  });
   const nodeStates = new Map<string, NodeState>();
   const recentGlobal: RecentEvent[] = [];
   const completedNodes = new Set<string>();
@@ -225,18 +347,30 @@ async function main(): Promise<void> {
     summary.transport.receivedEvents += 1;
     countInto(summary.transport.receivedByNode, event.nodeId);
 
-    const accepted = dedupeGate.filter({
+    const enrichedEvent = {
       ...event,
       ingestedAt,
-    } as any);
+    };
+
+    if (monitorAdapter) {
+      void (async () => {
+        await monitorOutageController?.tick();
+        monitorAdapter?.observeHeartbeat("transport", ingestedAt, {
+          eventId: event.id,
+          nodeId: event.nodeId,
+        });
+        await monitorAdapter?.ingest(enrichedEvent);
+        summary.monitor.lastSnapshot = monitorAdapter?.getSnapshot() ?? null;
+      })();
+      return;
+    }
+
+    const accepted = dedupeGate.filter(enrichedEvent as any);
     if (!accepted) {
       return;
     }
 
-    eventQueue.push({
-      ...event,
-      ingestedAt,
-    });
+    eventQueue.push(enrichedEvent);
   });
 
   adapter.onPeerState((state) => {
@@ -253,6 +387,26 @@ async function main(): Promise<void> {
       status: state.status,
       detail: state.detail ?? null,
     });
+
+    if (monitorAdapter) {
+      const monitorState =
+        state.status === "connected"
+          ? "online"
+          : state.status === "disconnected"
+            ? "offline"
+            : "degraded";
+      void monitorAdapter.updateComponentHealth("transport", monitorState, {
+        peerId: state.peerId,
+        connectionId: state.connectionId ?? null,
+        detail: state.detail ?? null,
+      });
+      appendMonitorHealth(runtimeConfig, clock, "transport_peer_state", {
+        peerId: state.peerId,
+        connectionId: state.connectionId ?? null,
+        status: state.status,
+        mappedState: monitorState,
+      });
+    }
   });
 
   adapter.onError((error) => {
@@ -266,6 +420,14 @@ async function main(): Promise<void> {
       relatedEventIds: [],
       message: error.detail,
     });
+
+    if (monitorAdapter) {
+      void monitorAdapter.updateComponentHealth("transport", "degraded", {
+        peerId: error.peerId ?? null,
+        connectionId: error.connectionId ?? null,
+        detail: error.detail,
+      });
+    }
   });
 
   const orderingPromise = (async () => {
@@ -347,10 +509,31 @@ async function main(): Promise<void> {
 
   try {
     await adapter.start();
+    await monitorOutageController?.tick();
     heartbeatTimer = setInterval(() => {
       appendHeartbeat(runtimeConfig, summary, clock, dedupeGate, completedNodes.size);
+      if (monitorAdapter) {
+        void monitorOutageController?.tick();
+        summary.monitor.lastSnapshot = monitorAdapter.getSnapshot();
+        appendMonitorHeartbeat(
+          runtimeConfig,
+          clock,
+          summary,
+          completedNodes.size,
+          monitorAdapter,
+        );
+      }
     }, Math.max(250, Math.ceil(Number(runtimeConfig.reportEveryMs) / runtimeConfig.timeScale)));
     appendHeartbeat(runtimeConfig, summary, clock, dedupeGate, completedNodes.size);
+    if (monitorAdapter) {
+      appendMonitorHeartbeat(
+        runtimeConfig,
+        clock,
+        summary,
+        completedNodes.size,
+        monitorAdapter,
+      );
+    }
 
     await Promise.all(
       [...nodeStates.values()].map((nodeState) =>
@@ -399,12 +582,32 @@ async function main(): Promise<void> {
     eventQueue.close();
     await Promise.allSettled([orderingPromise, adapter.stop()]);
     summary.dedupe = dedupeGate.getStats();
+    if (monitorAdapter) {
+      summary.monitor.lastSnapshot = monitorAdapter.getSnapshot();
+      summary.monitor.lastReplaySnapshot = monitorAdapter.getReplaySnapshot();
+    }
     finalizeSummary(summary, clock, runtimeConfig, stopRequested);
     appendHeartbeat(runtimeConfig, summary, clock, dedupeGate, completedNodes.size, "final");
+    if (monitorAdapter) {
+      appendMonitorHeartbeat(
+        runtimeConfig,
+        clock,
+        summary,
+        completedNodes.size,
+        monitorAdapter,
+        "final",
+      );
+      writeFileSync(
+        runtimeConfig.artifacts.monitorSummaryPath,
+        `${stringifyJson(summary.monitor)}\n`,
+        "utf8",
+      );
+      monitorAdapter.close();
+    }
     dedupeGate.destroy();
     writeFileSync(
       runtimeConfig.artifacts.summaryPath,
-      `${JSON.stringify(summary, null, 2)}\n`,
+      `${stringifyJson(summary)}\n`,
       "utf8",
     );
     appendLifecycleEvent(runtimeConfig, clock, "adapter_runtime_finished", {
@@ -939,6 +1142,10 @@ function createSummary(
       duplicateLeakPath: config.artifacts.duplicateLeakPath,
       lifecyclePath: config.artifacts.lifecyclePath,
       configPath: config.artifacts.configPath,
+      monitorHeartbeatPath: config.artifacts.monitorHeartbeatPath,
+      monitorHealthPath: config.artifacts.monitorHealthPath,
+      monitorReplayPath: config.artifacts.monitorReplayPath,
+      monitorSummaryPath: config.artifacts.monitorSummaryPath,
     },
     config: {
       durationMs: config.durationMs.toString(),
@@ -964,6 +1171,13 @@ function createSummary(
       profileDescription: config.workloadProfile?.description ?? "",
       profileSource: config.profileSource ?? null,
       pipelineModule: config.pipelineModule ?? null,
+      monitorConfig: {
+        enabled: config.monitorConfig.enabled,
+        moduleSpecifier: config.monitorConfig.moduleSpecifier,
+        databasePath: config.monitorConfig.databasePath,
+        replayBatchSize: config.monitorConfig.replayBatchSize,
+        scenarioId: config.monitorConfig.scenarioId,
+      },
     },
     timing: {
       startedAtIso: new Date(config.wallStartMs).toISOString(),
@@ -998,6 +1212,21 @@ function createSummary(
       byConfidence: {} as Record<string, number>,
     },
     dedupe: {},
+    monitor: {
+      enabled: false,
+      moduleSpecifier: null as string | null,
+      scenarioId: null as string | null,
+      bufferedEvents: 0,
+      forwardedToDedupe: 0,
+      forwardedToOrder: 0,
+      replayState: "idle",
+      routingModes: {} as Record<string, number>,
+      deliveryModes: {} as Record<string, number>,
+      replayFailureInjected: false,
+      lastSnapshot: null as JsonRecord | null,
+      lastReplaySnapshot: null as JsonRecord | null,
+      analysis: null as JsonRecord | null,
+    },
     simulation: {
       generated: 0,
       delivered: 0,
@@ -1043,6 +1272,67 @@ function finalizeSummary(
     clock.simulationNowMs() - clock.simulatedStartMs
   ).toString();
   summary.timing.interrupted = interrupted;
+  if (summary.monitor?.enabled && summary.monitor.lastSnapshot) {
+    const reservoir = summary.monitor.lastSnapshot.reservoir ?? {};
+    summary.monitor.pendingRows = Number(reservoir.totalPendingRows ?? 0);
+    summary.monitor.oldestPendingAgeMs = String(
+      reservoir.oldestPendingAgeMs ?? "0",
+    );
+    summary.monitor.analysis = summarizeMonitorAnalysis(summary.monitor);
+  }
+}
+
+function summarizeMonitorAnalysis(monitor: JsonRecord): JsonRecord {
+  const routingModes = monitor.routingModes ?? {};
+  const deliveryModes = monitor.deliveryModes ?? {};
+  const pendingRows = Number(
+    monitor.pendingRows ?? monitor.lastSnapshot?.reservoir?.totalPendingRows ?? 0,
+  );
+  const retryWaitingRows = Number(
+    monitor.retryWaitingRows ?? monitor.lastSnapshot?.reservoir?.retryWaitingRows ?? 0,
+  );
+  const replayNextRetryAt =
+    monitor.replayNextRetryAt ?? monitor.lastReplaySnapshot?.nextRetryAt ?? null;
+  const replayConsecutiveFailureCount = Number(
+    monitor.replayConsecutiveFailureCount ??
+      monitor.lastReplaySnapshot?.consecutiveFailureCount ??
+      0,
+  );
+  const replayState = String(
+    monitor.replayState ?? monitor.lastReplaySnapshot?.state ?? "unknown",
+  );
+
+  return {
+    sawNormalFlow: Number(routingModes.normal ?? 0) > 0,
+    sawDedupeBypass:
+      Number(routingModes.dedupe_bypass_throttled ?? 0) > 0 ||
+      Number(deliveryModes.dedupe_bypass_throttled ?? 0) > 0 ||
+      Number(monitor.forwardedToOrder ?? 0) > 0,
+    sawOrderBufferOnly: Number(routingModes.order_buffer_only ?? 0) > 0,
+    sawReplayThroughDedupe: Number(routingModes.replay_through_dedupe ?? 0) > 0,
+    finalReplayState: replayState,
+    endedDrained: pendingRows === 0,
+    retryWaitingRows,
+    replayNextRetryAt,
+    replayConsecutiveFailureCount,
+    replayFailureInjected: Boolean(monitor.replayFailureInjected),
+    dominantRoutingMode: findDominantMode(routingModes),
+    dominantDeliveryMode: findDominantMode(deliveryModes),
+  };
+}
+
+function findDominantMode(bucket: Record<string, number>): string | null {
+  let winner: string | null = null;
+  let winnerCount = -1;
+
+  for (const [mode, count] of Object.entries(bucket)) {
+    if (count > winnerCount) {
+      winner = mode;
+      winnerCount = count;
+    }
+  }
+
+  return winner;
 }
 
 function appendHeartbeat(
@@ -1072,6 +1362,71 @@ function appendHeartbeat(
       rssBytes: memory.rss,
       heapUsedBytes: memory.heapUsed,
       heapTotalBytes: memory.heapTotal,
+    })}\n`,
+    "utf8",
+  );
+}
+
+function appendMonitorHeartbeat(
+  config: RuntimeConfigWithArtifacts,
+  clock: ReturnType<typeof createSimulationClock>,
+  summary: JsonRecord,
+  completedNodes: number,
+  monitorAdapter: HarnessMonitorAdapter,
+  kind = "progress",
+): void {
+  const snapshot = monitorAdapter.getSnapshot() as Record<string, any>;
+  appendFileSync(
+    config.artifacts.monitorHeartbeatPath,
+    `${stringifyJson({
+      timestampIso: new Date().toISOString(),
+      kind,
+      wallElapsedMs: Date.now() - config.wallStartMs,
+      simulatedElapsedMs: (clock.simulationNowMs() - clock.simulatedStartMs).toString(),
+      completedNodes,
+      routingMode: snapshot.routingMode ?? null,
+      throttleTier: snapshot.throttleTier ?? null,
+      replayState: snapshot.replay?.state ?? null,
+      pendingRows: snapshot.reservoir?.totalPendingRows ?? null,
+      monitor: snapshot,
+      transportReceived: summary.transport.receivedEvents,
+      ordered: summary.stream.orderedEvents,
+    })}\n`,
+    "utf8",
+  );
+}
+
+function appendMonitorHealth(
+  config: RuntimeConfigWithArtifacts,
+  clock: ReturnType<typeof createSimulationClock>,
+  event: string,
+  details: JsonRecord = {},
+): void {
+  appendFileSync(
+    config.artifacts.monitorHealthPath,
+    `${stringifyJson({
+      timestampIso: new Date().toISOString(),
+      event,
+      wallElapsedMs: Date.now() - config.wallStartMs,
+      simulatedElapsedMs: (clock.simulationNowMs() - clock.simulatedStartMs).toString(),
+      ...details,
+    })}\n`,
+    "utf8",
+  );
+}
+
+function appendMonitorReplay(
+  config: RuntimeConfigWithArtifacts,
+  clock: ReturnType<typeof createSimulationClock>,
+  details: JsonRecord = {},
+): void {
+  appendFileSync(
+    config.artifacts.monitorReplayPath,
+    `${stringifyJson({
+      timestampIso: new Date().toISOString(),
+      wallElapsedMs: Date.now() - config.wallStartMs,
+      simulatedElapsedMs: (clock.simulationNowMs() - clock.simulatedStartMs).toString(),
+      ...details,
     })}\n`,
     "utf8",
   );
