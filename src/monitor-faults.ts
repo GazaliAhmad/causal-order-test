@@ -1,5 +1,6 @@
 import type { RuntimeMonitorConfig } from "./deployment-common.js";
 import type { HarnessMonitorAdapter } from "./pipeline-types.js";
+import { resolveMonitorScenario } from "./monitor-scenarios.js";
 
 type ControlledMonitorComponent = "dedupe" | "causal-order";
 type ControlledMonitorState = "online" | "offline";
@@ -32,10 +33,12 @@ export function createMonitorOutageController(options: {
     return null;
   }
 
-  const scenarioId = options.monitorConfig.scenarioId;
-  if (!scenarioId) {
+  const scenario = resolveMonitorScenario(options.monitorConfig.scenarioId);
+  if (!scenario || scenario.kind === "healthy") {
     return null;
   }
+
+  const scenarioId = scenario.id;
 
   const lastState: Partial<Record<ControlledMonitorComponent, ControlledMonitorState>> =
     {};
@@ -102,37 +105,37 @@ function resolveMonitorScenarioSnapshot(input: {
   const inOutage =
     input.elapsedMs >= window.startOffsetMs && input.elapsedMs < window.endOffsetMs;
 
-  switch (input.scenarioId) {
-    case "monitor-dedupe-outage":
+  const scenario = resolveMonitorScenario(input.scenarioId);
+  if (!scenario) {
+    throw new Error("A monitor scenario is required for outage injection");
+  }
+
+  switch (scenario.kind) {
+    case "healthy":
+    case "transport_outage":
+      return {
+        label: scenario.kind,
+        dedupe: "online",
+        causalOrder: "online",
+      };
+    case "dedupe_bypass":
       return {
         label: inOutage ? "dedupe_outage" : "healthy_or_recovery",
         dedupe: inOutage ? "offline" : "online",
         causalOrder: "online",
       };
-    case "monitor-order-outage":
-    case "monitor-replay-retry-backoff":
+    case "order_outage":
+    case "replay_retry":
       return {
         label: inOutage ? "order_outage" : "healthy_or_recovery",
         dedupe: "online",
         causalOrder: inOutage ? "offline" : "online",
       };
-    case "monitor-dual-outage":
+    case "dual_outage":
       return {
         label: inOutage ? "dual_outage" : "healthy_or_recovery",
         dedupe: inOutage ? "offline" : "online",
         causalOrder: inOutage ? "offline" : "online",
-      };
-    case "monitor-recovery-through-dedupe":
-      return {
-        label: inOutage ? "dedupe_outage_then_replay" : "recovery_through_dedupe",
-        dedupe: inOutage ? "offline" : "online",
-        causalOrder: "online",
-      };
-    default:
-      return {
-        label: "healthy",
-        dedupe: "online",
-        causalOrder: "online",
       };
   }
 }

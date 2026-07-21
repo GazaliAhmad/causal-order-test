@@ -2,6 +2,17 @@
 
 All notable changes to `@causal-order/testing` will be documented in this file.
 
+## 0.3.0
+
+- Raised the runtime floor to Node `>=22.13.0`, updated CI to Node 22 and Node 24 LTS, and aligned development with monitor `0.5.x` and built-in `node:sqlite`.
+- Added explicit dedupe-bypass behavior while preserving `monitor-dedupe-bypass` and `monitor-recovery-through-dedupe` as compatibility aliases for the published monitor scenario catalog; `monitor-order-outage` remains the canonical replay-through-dedupe validation path.
+- Added serialized, bounded ownership for asynchronous monitor ingestion, health, and recovery operations so shutdown waits before closing the causal-order input queue.
+- Added scenario-aware adapter verdicts that distinguish a clean pass, expected bypass degradation, contract failure, and invalid execution across healthy, transport, dedupe, order, dual-outage, and retry scenarios.
+- Aligned development and peer contracts with `causal-order@1.0.x`, `@causal-order/dedupe@1.2.x`, `@causal-order/monitor@0.5.x`, and `@causal-order/transport@0.1.x`.
+- Qualified the installed and clean packed-consumer stack against `@causal-order/transport@0.1.3` while retaining the supported transport `0.1.x` peer floor at `0.1.2`.
+- Added structured dedupe reason and identity-source evidence, versioned monitor operator/capacity/lifecycle snapshots, bounded lifecycle flushing, deterministic installed-stack contracts, and clean packed-consumer validation.
+- Streamlined the package README around the npm consumer contract and moved the detailed adapter, artifact, CLI, scenario, and operational reference into `docs/integration-reference.md` without removing historical release records.
+
 ## 0.2.6
 
 - Added a dedicated `monitor-replay-retry-backoff` scenario that forces a replay delivery failure so monitor retry/backoff behavior can be observed through the harness.

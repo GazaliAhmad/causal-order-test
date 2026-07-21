@@ -1,6 +1,6 @@
 {
   "name": "@causal-order/testing",
-  "version": "0.2.6",
+  "version": "0.3.0",
   "description": "Systems-testing and runtime-validation tooling for the causal-order stack.",
   "author": "Gazali Ahmad",
   "license": "MIT",
@@ -58,7 +58,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13.0"
   },
   "publishConfig": {
     "access": "public"
@@ -81,10 +81,14 @@
     "build": "tsc -p tsconfig.build.json",
     "check": "tsc -p tsconfig.json --noEmit",
     "test:smoke": "npm run build && node scripts/smoke.mjs",
-    "ci": "npm run check && npm run test:smoke && npm run pack:check",
-    "prepack": "npm run build",
-    "pack:check": "npm pack --dry-run",
-    "publish:dry-run": "npm publish --dry-run --access public",
+    "test:stack-contract": "node scripts/stack-contract.mjs",
+    "test:packed-stack": "node scripts/packed-stack-contract.mjs",
+    "ci": "npm run check && npm run test:stack-contract && npm run test:smoke && npm run test:packed-stack && npm run pack:check",
+    "prepack": "npm run publish:prepare:check && npm run build",
+    "pack:check": "npm pack --dry-run --cache ./.local/npm-cache",
+    "publish:dry-run": "npm publish --dry-run --access public --cache ./.local/npm-cache",
+    "publish:prepare": "node scripts/prepare-publish.mjs",
+    "publish:prepare:check": "node scripts/prepare-publish.mjs --check",
     "release:check": "npm run ci && npm run publish:dry-run",
     "runtime": "npm run build && node .build/src/deployment-runtime.js",
     "runtime:rejoin": "npm run build && node .build/src/deployment-runtime-rejoin.js",
@@ -95,13 +99,17 @@
     "runtime:adapter": "npm run build && node .build/src/adapter-runtime.js"
   },
   "peerDependencies": {
-    "@causal-order/monitor": ">=0.0.9",
-    "@causal-order/dedupe": ">=1.1.1",
-    "@causal-order/transport": ">=0.1.1",
-    "causal-order": ">=1.0.0"
+    "@causal-order/monitor": "^0.5.0",
+    "@causal-order/dedupe": "^1.2.0",
+    "@causal-order/transport": "^0.1.2",
+    "causal-order": "^1.0.0"
   },
   "devDependencies": {
+    "@causal-order/dedupe": "^1.2.0",
+    "@causal-order/monitor": "^0.5.0",
+    "@causal-order/transport": "^0.1.3",
     "@types/node": "^25.9.2",
+    "causal-order": "^1.0.0",
     "typescript": "^6.0.3"
   }
 }
