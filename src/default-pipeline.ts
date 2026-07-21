@@ -18,6 +18,7 @@ export const harnessPipeline: HarnessPipelineProvider = {
     } as any);
     return {
       filter: (event) => gate.filter(event as any),
+      filterWithResult: (event) => gate.filterWithResult(event as any),
       updateWindow: (seconds) => gate.updateWindow(seconds),
       getStats: () => gate.getStats() as unknown as Record<string, unknown>,
       destroy: () => gate.destroy(),
@@ -97,6 +98,14 @@ export const harnessPipeline: HarnessPipelineProvider = {
       getSnapshot: () => rawAdapter.getSnapshot() as Record<string, unknown>,
       getReplaySnapshot: () =>
         rawAdapter.getReplaySnapshot() as Record<string, unknown>,
+      getOperatorSnapshot: () =>
+        rawAdapter.getOperatorSnapshot() as Record<string, unknown>,
+      getCapacitySnapshot: () =>
+        rawAdapter.capacity.getSnapshot() as Record<string, unknown>,
+      getLifecycleSnapshot: () =>
+        rawAdapter.lifecycle.getSnapshot() as Record<string, unknown>,
+      flushLifecycle: (timeoutMs) =>
+        rawAdapter.lifecycle.flush(timeoutMs) as Promise<Record<string, unknown>>,
       reconcileRecovery: (limit) => rawAdapter.reconcileRecovery(limit),
       close: () => rawAdapter.close(),
     };

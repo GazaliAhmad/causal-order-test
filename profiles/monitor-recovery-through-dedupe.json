@@ -1,6 +1,6 @@
 {
   "name": "monitor-recovery-through-dedupe",
-  "description": "Monitor profile for replay-through-dedupe recovery checks with meaningful cross-node causality and moderate backlog pressure.",
+  "description": "Compatibility profile for the order-outage contract where buffered recovery must replay through restored dedupe. Prefer monitor-order-outage for new runs.",
   "dependencies": {
     "steadyCrossNodeChance": 0.34,
     "chaoticCrossNodeChance": 0.52,

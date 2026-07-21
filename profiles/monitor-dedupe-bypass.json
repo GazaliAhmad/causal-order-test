@@ -1,0 +1,17 @@
+{
+  "name": "monitor-dedupe-bypass",
+  "description": "Monitor profile for degraded dedupe-bypass checks where duplicate anomalies can reach causal-order and must be classified as expected route exposure.",
+  "dependencies": {
+    "steadyCrossNodeChance": 0.34,
+    "chaoticCrossNodeChance": 0.52,
+    "crossNodeParentChance": 0.78
+  },
+  "phaseRates": {
+    "steadyEventsPerSecond": 16,
+    "chaosMultiplier": 1.65
+  },
+  "duplicates": {
+    "steadyChance": 0.0012,
+    "chaoticChance": 0.007
+  }
+}

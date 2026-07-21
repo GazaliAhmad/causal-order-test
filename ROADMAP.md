@@ -1,20 +1,52 @@
 # Roadmap
 
-## Current Baseline
+## Current Release: `v0.3.0` Stack Contract
 
-- `0.2.6` is the current publish baseline.
-- The published reporting baseline now includes dedupe-aware adapter-run summaries, `@causal-order/transport` wall-clock artifact support, monitor-aware outage summaries, and the replay retry-backoff scenario with failed replay session and retry-horizon visibility.
-- The published `@causal-order/testing` flow is now aligned with the published `@causal-order/transport/testing` consumer path.
-- A new `transport-sanity-mesh` profile now provides a low-noise baseline for transport verification before heavier stress runs.
-- The next iteration should build on that clearer reporting baseline instead of treating expected dedupe drops as duplicate leakage.
+### Goal
 
-## Next Iteration: Stricter Memory Model
+Qualify the harness against the current package stack:
+
+```text
+simulated nodes
+  -> @causal-order/transport
+  -> @causal-order/monitor
+  -> @causal-order/dedupe
+  -> causal-order
+```
+
+The monitor stage is optional for baseline runs and required for monitor-aware scenarios.
+
+### Release scope
+
+- require Node `>=22.13.0` and run CI on Node 22 and Node 24
+- qualify `causal-order@1.0.x`, `@causal-order/dedupe@1.2.x`, `@causal-order/monitor@0.5.x`, and `@causal-order/transport@0.1.3`, while retaining compatibility with transport `>=0.1.2 <0.2.0`
+- capture structured dedupe decisions without filtering a delivery twice
+- preserve published monitor scenario names through explicit compatibility aliases
+- distinguish expected dedupe-bypass degradation from replay-through-dedupe recovery
+- make scenario contract failures produce non-zero exits while retaining artifacts
+- serialize and bound harness-owned monitor operations before shutdown
+- capture versioned monitor operator, capacity, and lifecycle evidence
+- validate admission, capacity refusal, lifecycle isolation, restart, and replay through the installed stack
+- validate the packed testing artifact from a clean ESM consumer
+
+### Definition of done
+
+- the exact dependency tree is recorded and contains dedupe `1.2.x`
+- healthy, bypass, order-outage, dual-outage, and retry contracts have scenario-aware verdicts
+- replay always returns through restored dedupe
+- protective refusal is not reported as acceptance
+- required pending work drains before downstream shutdown
+- deterministic installed-stack and packed-consumer gates pass
+- CI passes on Node 22 and Node 24; the single npm publish job runs on Node 24
+- README, changelog, package metadata, lockfile, profiles, and artifacts agree on `0.3.0`
+
+## Following Iteration: Stricter Memory Model
 
 ### Goal
 
 Make `@causal-order/testing` a thinner harness so it contributes less memory overhead during live runs and behaves more like a driver/observer around the installed stack:
 
-`nodes -> @causal-order/transport -> @causal-order/dedupe -> causal-order`
+`nodes -> @causal-order/transport -> [@causal-order/monitor] -> @causal-order/dedupe -> causal-order`
 
 ### Why This Iteration
 
@@ -238,3 +270,11 @@ Success means:
 - the harness contributes less meaningful runtime memory overhead
 - maintainers gain clearer confidence about what memory belongs to the harness versus the stack under test
 - report output stays aligned with the actual counters emitted by the runtime
+
+## Historical Baseline: `v0.2.6`
+
+- `0.2.6` was the published baseline before the `0.3.0` stack-contract release line.
+- Its reporting baseline included dedupe-aware adapter-run summaries, `@causal-order/transport` wall-clock artifact support, monitor-aware outage summaries, and the replay retry-backoff scenario with failed replay session and retry-horizon visibility.
+- The `@causal-order/testing` flow was aligned with the published `@causal-order/transport/testing` consumer path.
+- The `transport-sanity-mesh` profile provided a low-noise baseline for transport verification before heavier stress runs.
+- `0.3.0` builds on that reporting baseline instead of treating expected dedupe drops as duplicate leakage.

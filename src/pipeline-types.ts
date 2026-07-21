@@ -1,4 +1,5 @@
 import type { RuntimeDedupeConfig, SimulationEvent } from "./deployment-common.js";
+import type { DedupeFilterResult } from "@causal-order/dedupe";
 
 export interface HarnessClockAdapter {
   now(): SimulationEvent["clock"];
@@ -7,6 +8,7 @@ export interface HarnessClockAdapter {
 
 export interface HarnessDedupeAdapter {
   filter(event: SimulationEvent): unknown;
+  filterWithResult?(event: SimulationEvent): DedupeFilterResult;
   updateWindow?(seconds: number): void;
   getStats(): Record<string, unknown>;
   destroy(): void;
@@ -42,6 +44,10 @@ export interface HarnessMonitorAdapter {
   ): Promise<void> | void;
   getSnapshot(): Record<string, unknown>;
   getReplaySnapshot(): Record<string, unknown>;
+  getOperatorSnapshot?(): Record<string, unknown>;
+  getCapacitySnapshot?(): Record<string, unknown>;
+  getLifecycleSnapshot?(): Record<string, unknown>;
+  flushLifecycle?(timeoutMs?: bigint): Promise<Record<string, unknown>>;
   reconcileRecovery?(limit?: number): Promise<Record<string, unknown> | null> | Record<string, unknown> | null;
   close(): void;
 }

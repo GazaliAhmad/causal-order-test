@@ -20,6 +20,7 @@ import {
   type SimulationEvent,
 } from "./deployment-common.js";
 import { createMonitorOutageController } from "./monitor-faults.js";
+import { resolveMonitorScenario } from "./monitor-scenarios.js";
 import { loadHarnessPipeline } from "./pipeline-loader.js";
 import type {
   HarnessClockAdapter,
@@ -79,6 +80,54 @@ type RecentEvent = {
 type PendingTracker = {
   current: number;
 };
+
+class AsyncOperationTracker {
+  #tail: Promise<void> = Promise.resolve();
+  #pendingCount = 0;
+  #maxPendingCount = 0;
+  #firstFailure: unknown = null;
+
+  constructor(readonly limit = 4_096) {}
+
+  run(operation: () => Promise<void> | void): void {
+    if (this.#pendingCount >= this.limit) {
+      this.#firstFailure ??= new Error(
+        `Monitor operation queue exceeded its ${this.limit} operation limit`,
+      );
+      return;
+    }
+
+    this.#pendingCount += 1;
+    this.#maxPendingCount = Math.max(this.#maxPendingCount, this.#pendingCount);
+    const scheduled = this.#tail
+      .then(operation)
+      .catch((error) => {
+        this.#firstFailure ??= error;
+      })
+      .finally(() => {
+        this.#pendingCount -= 1;
+      });
+    this.#tail = scheduled;
+  }
+
+  async drain(): Promise<void> {
+    await this.#tail;
+
+    if (this.#firstFailure !== null) {
+      const failure = this.#firstFailure;
+      this.#firstFailure = null;
+      throw failure;
+    }
+  }
+
+  getSnapshot(): Record<string, number> {
+    return {
+      pendingOperations: this.#pendingCount,
+      maxPendingOperations: this.#maxPendingCount,
+      operationLimit: this.limit,
+    };
+  }
+}
 
 class AsyncQueue<T> {
   #items: T[] = [];
@@ -178,6 +227,7 @@ async function main(): Promise<void> {
   });
 
   const eventQueue = new AsyncQueue<SimulationEvent>();
+  const monitorOperations = new AsyncOperationTracker();
   const dedupeGate = pipeline.createDedupeAdapter({
     config: runtimeConfig.dedupeConfig,
     nowProvider: () => clock.simulationNowMs(),
@@ -192,11 +242,20 @@ async function main(): Promise<void> {
   };
   const pushThroughDedupe = (event: SimulationEvent) => {
     const ingestedAt = event.ingestedAt ?? clock.simulationNowMs();
-    const accepted = dedupeGate.filter({
+    const dedupeEvent = {
       ...event,
       ingestedAt,
-    } as any);
-    if (!accepted) {
+    } as any;
+    const result = dedupeGate.filterWithResult
+      ? dedupeGate.filterWithResult(dedupeEvent)
+      : {
+          accepted: Boolean(dedupeGate.filter(dedupeEvent)),
+          reason: "legacy_boolean_result",
+          identitySource: "unknown",
+        };
+    countInto(summary.dedupeDecisions.byReason, result.reason);
+    countInto(summary.dedupeDecisions.byIdentitySource, result.identitySource);
+    if (!result.accepted) {
       return false;
     }
 
@@ -234,6 +293,11 @@ async function main(): Promise<void> {
           throw new Error("simulated replay delivery failure for retry-backoff validation");
         }
         summary.monitor.forwardedToDedupe += 1;
+        if (context?.replay === true) {
+          summary.monitor.replayDeliveriesToDedupe += 1;
+        } else {
+          summary.monitor.normalDeliveriesToDedupe += 1;
+        }
         pushThroughDedupe(event);
       },
       deliverToOrder: (event) => {
@@ -353,7 +417,7 @@ async function main(): Promise<void> {
     };
 
     if (monitorAdapter) {
-      void (async () => {
+      monitorOperations.run(async () => {
         await monitorOutageController?.tick();
         monitorAdapter?.observeHeartbeat("transport", ingestedAt, {
           eventId: event.id,
@@ -361,16 +425,11 @@ async function main(): Promise<void> {
         });
         await monitorAdapter?.ingest(enrichedEvent);
         summary.monitor.lastSnapshot = monitorAdapter?.getSnapshot() ?? null;
-      })();
+      });
       return;
     }
 
-    const accepted = dedupeGate.filter(enrichedEvent as any);
-    if (!accepted) {
-      return;
-    }
-
-    eventQueue.push(enrichedEvent);
+    pushThroughDedupe(enrichedEvent);
   });
 
   adapter.onPeerState((state) => {
@@ -395,10 +454,12 @@ async function main(): Promise<void> {
           : state.status === "disconnected"
             ? "offline"
             : "degraded";
-      void monitorAdapter.updateComponentHealth("transport", monitorState, {
-        peerId: state.peerId,
-        connectionId: state.connectionId ?? null,
-        detail: state.detail ?? null,
+      monitorOperations.run(async () => {
+        await monitorAdapter?.updateComponentHealth("transport", monitorState, {
+          peerId: state.peerId,
+          connectionId: state.connectionId ?? null,
+          detail: state.detail ?? null,
+        });
       });
       appendMonitorHealth(runtimeConfig, clock, "transport_peer_state", {
         peerId: state.peerId,
@@ -422,10 +483,12 @@ async function main(): Promise<void> {
     });
 
     if (monitorAdapter) {
-      void monitorAdapter.updateComponentHealth("transport", "degraded", {
-        peerId: error.peerId ?? null,
-        connectionId: error.connectionId ?? null,
-        detail: error.detail,
+      monitorOperations.run(async () => {
+        await monitorAdapter?.updateComponentHealth("transport", "degraded", {
+          peerId: error.peerId ?? null,
+          connectionId: error.connectionId ?? null,
+          detail: error.detail,
+        });
       });
     }
   });
@@ -513,7 +576,9 @@ async function main(): Promise<void> {
     heartbeatTimer = setInterval(() => {
       appendHeartbeat(runtimeConfig, summary, clock, dedupeGate, completedNodes.size);
       if (monitorAdapter) {
-        void monitorOutageController?.tick();
+        monitorOperations.run(async () => {
+          await monitorOutageController?.tick();
+        });
         summary.monitor.lastSnapshot = monitorAdapter.getSnapshot();
         appendMonitorHeartbeat(
           runtimeConfig,
@@ -563,6 +628,13 @@ async function main(): Promise<void> {
       "pending adapter deliveries to drain",
     );
 
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    await adapter.stop();
+    await monitorOperations.drain();
+
     eventQueue.close();
     await orderingPromise;
     summary.outcome.status = stopRequested ? "interrupted" : "completed";
@@ -579,12 +651,32 @@ async function main(): Promise<void> {
       clearTimeout(timeout);
     }
 
+    await Promise.allSettled([monitorOperations.drain()]);
     eventQueue.close();
     await Promise.allSettled([orderingPromise, adapter.stop()]);
     summary.dedupe = dedupeGate.getStats();
+    summary.monitor.operationTracker = monitorOperations.getSnapshot();
     if (monitorAdapter) {
       summary.monitor.lastSnapshot = monitorAdapter.getSnapshot();
       summary.monitor.lastReplaySnapshot = monitorAdapter.getReplaySnapshot();
+      summary.monitor.operatorSnapshot =
+        monitorAdapter.getOperatorSnapshot?.() ?? null;
+      summary.monitor.capacitySnapshot =
+        monitorAdapter.getCapacitySnapshot?.() ?? null;
+      if (monitorAdapter.flushLifecycle) {
+        const [flushResult] = await Promise.allSettled([
+          monitorAdapter.flushLifecycle(1_000n),
+        ]);
+        summary.monitor.lifecycleFlush =
+          flushResult.status === "fulfilled"
+            ? flushResult.value
+            : {
+                status: "failed",
+                error: serializeError(flushResult.reason),
+              };
+      }
+      summary.monitor.lifecycleSnapshot =
+        monitorAdapter.getLifecycleSnapshot?.() ?? null;
     }
     finalizeSummary(summary, clock, runtimeConfig, stopRequested);
     appendHeartbeat(runtimeConfig, summary, clock, dedupeGate, completedNodes.size, "final");
@@ -610,6 +702,9 @@ async function main(): Promise<void> {
       `${stringifyJson(summary)}\n`,
       "utf8",
     );
+    if (summary.outcome.verdict === "fail_contract") {
+      process.exitCode = 1;
+    }
     appendLifecycleEvent(runtimeConfig, clock, "adapter_runtime_finished", {
       status: summary.outcome.status,
     });
@@ -1133,6 +1228,8 @@ function createSummary(
     outcome: {
       status: "running",
       failure: null,
+      verdict: "pending",
+      verdictReasons: [] as string[],
     },
     artifacts: {
       runDir: config.artifacts.runDir,
@@ -1212,12 +1309,18 @@ function createSummary(
       byConfidence: {} as Record<string, number>,
     },
     dedupe: {},
+    dedupeDecisions: {
+      byReason: {} as Record<string, number>,
+      byIdentitySource: {} as Record<string, number>,
+    },
     monitor: {
       enabled: false,
       moduleSpecifier: null as string | null,
       scenarioId: null as string | null,
       bufferedEvents: 0,
       forwardedToDedupe: 0,
+      normalDeliveriesToDedupe: 0,
+      replayDeliveriesToDedupe: 0,
       forwardedToOrder: 0,
       replayState: "idle",
       routingModes: {} as Record<string, number>,
@@ -1225,6 +1328,15 @@ function createSummary(
       replayFailureInjected: false,
       lastSnapshot: null as JsonRecord | null,
       lastReplaySnapshot: null as JsonRecord | null,
+      operatorSnapshot: null as JsonRecord | null,
+      capacitySnapshot: null as JsonRecord | null,
+      lifecycleSnapshot: null as JsonRecord | null,
+      lifecycleFlush: null as JsonRecord | null,
+      operationTracker: null as JsonRecord | null,
+      expectedContract: resolveMonitorScenarioContract(
+        config.monitorConfig.enabled,
+        config.monitorConfig.scenarioId,
+      ),
       analysis: null as JsonRecord | null,
     },
     simulation: {
@@ -1280,6 +1392,189 @@ function finalizeSummary(
     );
     summary.monitor.analysis = summarizeMonitorAnalysis(summary.monitor);
   }
+  const verdict = deriveScenarioVerdict(summary, config);
+  summary.outcome.verdict = verdict.verdict;
+  summary.outcome.verdictReasons = verdict.reasons;
+}
+
+function deriveScenarioVerdict(
+  summary: JsonRecord,
+  config: RuntimeConfigWithArtifacts,
+): { verdict: string; reasons: string[] } {
+  if (summary.outcome.status === "failed") {
+    return {
+      verdict: "invalid_run",
+      reasons: ["runtime execution failed before contract validation completed"],
+    };
+  }
+
+  if (summary.outcome.status === "interrupted") {
+    return {
+      verdict: "invalid_run",
+      reasons: ["runtime execution was interrupted"],
+    };
+  }
+
+  const reasons: string[] = [];
+  const duplicateErrors = Number(summary.stream.byAnomalyType.duplicate_event ?? 0);
+  const generated = Number(summary.simulation.generated ?? 0);
+  const ordered = Number(summary.stream.orderedEvents ?? 0);
+
+  if (!config.monitorConfig.enabled) {
+    if (duplicateErrors > 0) {
+      reasons.push(`causal-order observed ${duplicateErrors} duplicate_event anomalies`);
+    }
+    if (ordered !== generated) {
+      reasons.push(`ordered ${ordered} events but generated ${generated} unique events`);
+    }
+    return {
+      verdict: reasons.length === 0 ? "pass" : "fail_contract",
+      reasons,
+    };
+  }
+
+  const scenarioId = config.monitorConfig.scenarioId;
+  const scenario = resolveMonitorScenario(scenarioId);
+  const analysis = summary.monitor.analysis ?? {};
+  const sawNormal = Boolean(analysis.sawNormalFlow);
+  const sawBypass = Boolean(analysis.sawDedupeBypass);
+  const sawBuffer = Boolean(analysis.sawOrderBufferOnly);
+  const sawFullOutageBuffer = Boolean(analysis.sawFullOutageBuffer);
+  const sawReplay = Boolean(analysis.sawReplayThroughDedupe);
+  const endedDrained = Boolean(analysis.endedDrained);
+
+  if (!sawNormal) {
+    reasons.push("normal monitor flow was not observed");
+  }
+
+  if (scenario === null || scenario.kind === "healthy") {
+    if (sawBypass) {
+      reasons.push("healthy monitor run unexpectedly used dedupe bypass");
+    }
+    if (sawBuffer || sawFullOutageBuffer || sawReplay) {
+      reasons.push("healthy monitor run unexpectedly buffered or replayed work");
+    }
+  } else if (scenario.kind === "transport_outage") {
+    if (Number(summary.transport.peerStatesByStatus.disconnected ?? 0) === 0) {
+      reasons.push("transport-outage scenario did not observe a disconnected peer");
+    }
+    if (sawBypass) {
+      reasons.push("transport-outage scenario unexpectedly used dedupe bypass");
+    }
+  } else if (scenario.kind === "dedupe_bypass") {
+    if (!sawBypass) {
+      reasons.push("dedupe-bypass scenario did not observe dedupe bypass");
+    }
+    if (!endedDrained) {
+      reasons.push("dedupe-bypass scenario ended with pending monitor rows");
+    }
+    return {
+      verdict:
+        reasons.length === 0
+          ? "pass_with_expected_degradation"
+          : "fail_contract",
+      reasons:
+        reasons.length === 0
+          ? [
+              `dedupe bypass was exercised; ${duplicateErrors} duplicate_event anomalies were observed outside dedupe`,
+            ]
+          : reasons,
+    };
+  } else {
+    if (scenario.kind === "dual_outage") {
+      if (!sawFullOutageBuffer) {
+        reasons.push(`${scenarioId} did not observe full-outage buffering`);
+      }
+    } else if (!sawBuffer) {
+      reasons.push(`${scenarioId} did not observe order buffering`);
+    }
+    if (!sawReplay) {
+      reasons.push(`${scenarioId} did not observe replay through dedupe`);
+    }
+    if (sawBypass) {
+      reasons.push(`${scenarioId} unexpectedly used dedupe bypass`);
+    }
+    if (!endedDrained) {
+      reasons.push(`${scenarioId} ended with pending monitor rows`);
+    }
+  }
+
+  if (duplicateErrors > 0) {
+    reasons.push(`causal-order observed ${duplicateErrors} duplicate_event anomalies`);
+  }
+  if (ordered !== generated) {
+    reasons.push(`ordered ${ordered} events but generated ${generated} unique events`);
+  }
+  if (
+    scenario?.kind === "replay_retry" &&
+    !Boolean(analysis.replayFailureInjected)
+  ) {
+    reasons.push("replay retry scenario did not inject its expected failure");
+  }
+
+  return {
+    verdict: reasons.length === 0 ? "pass" : "fail_contract",
+    reasons,
+  };
+}
+
+function resolveMonitorScenarioContract(
+  enabled: boolean,
+  scenarioId: string | null,
+): JsonRecord | null {
+  if (!enabled) {
+    return null;
+  }
+  const scenario = resolveMonitorScenario(scenarioId);
+  if (scenario === null || scenario.kind === "healthy") {
+    return {
+      expectedRouting: ["normal"],
+      bypassPermitted: false,
+      bufferingRequired: false,
+      replayRequired: false,
+      finalDrainRequired: true,
+      duplicateErrorsPermitted: false,
+    };
+  }
+  if (scenario.kind === "transport_outage") {
+    return {
+      expectedRouting: ["normal"],
+      expectedTransportStates: ["disconnected", "connected"],
+      bypassPermitted: false,
+      bufferingRequired: false,
+      replayRequired: false,
+      finalDrainRequired: true,
+      duplicateErrorsPermitted: false,
+    };
+  }
+  if (scenario.kind === "dedupe_bypass") {
+    return {
+      expectedRouting: ["normal", "dedupe_bypass_throttled"],
+      bypassPermitted: true,
+      bufferingRequired: false,
+      replayRequired: false,
+      finalDrainRequired: true,
+      duplicateErrorsPermitted: true,
+    };
+  }
+  if (scenario.kind === "dual_outage") {
+    return {
+      expectedRouting: ["normal", "full_outage_buffer", "replay_through_dedupe"],
+      bypassPermitted: false,
+      bufferingRequired: true,
+      replayRequired: true,
+      finalDrainRequired: true,
+      duplicateErrorsPermitted: false,
+    };
+  }
+  return {
+    expectedRouting: ["normal", "order_buffer_only", "replay_through_dedupe"],
+    bypassPermitted: false,
+    bufferingRequired: true,
+    replayRequired: true,
+    finalDrainRequired: true,
+    duplicateErrorsPermitted: false,
+  };
 }
 
 function summarizeMonitorAnalysis(monitor: JsonRecord): JsonRecord {
@@ -1309,7 +1604,10 @@ function summarizeMonitorAnalysis(monitor: JsonRecord): JsonRecord {
       Number(deliveryModes.dedupe_bypass_throttled ?? 0) > 0 ||
       Number(monitor.forwardedToOrder ?? 0) > 0,
     sawOrderBufferOnly: Number(routingModes.order_buffer_only ?? 0) > 0,
-    sawReplayThroughDedupe: Number(routingModes.replay_through_dedupe ?? 0) > 0,
+    sawFullOutageBuffer: Number(routingModes.full_outage_buffer ?? 0) > 0,
+    sawReplayThroughDedupe:
+      Number(monitor.replayDeliveriesToDedupe ?? 0) > 0 ||
+      Number(routingModes.replay_through_dedupe ?? 0) > 0,
     finalReplayState: replayState,
     endedDrained: pendingRows === 0,
     retryWaitingRows,

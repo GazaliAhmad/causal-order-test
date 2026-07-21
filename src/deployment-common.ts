@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { resolveMonitorScenarioId } from "./monitor-scenarios.js";
+
 const PROFILE_DIR = resolve(
   dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -405,7 +407,9 @@ export function buildConfig(argv: string[]): RuntimeConfig | { help: true } {
         parsed.monitorPruneIntervalMs ?? DEFAULTS.monitorPruneIntervalMs,
       replayBatchSize:
         parsed.monitorReplayBatchSize ?? DEFAULTS.monitorReplayBatchSize,
-      scenarioId: parsed.monitorScenario ?? DEFAULTS.monitorScenario,
+      scenarioId: resolveMonitorScenarioId(
+        parsed.monitorScenario ?? DEFAULTS.monitorScenario,
+      ),
     },
     profileSource: parsed.profileFile
       ? resolve(parsed.profileFile)
@@ -990,7 +994,9 @@ export function deserializeConfig(serialized: Record<string, any>): RuntimeConfi
         serialized.monitorConfig?.replayBatchSize ??
           DEFAULTS.monitorReplayBatchSize,
       ),
-      scenarioId: serialized.monitorConfig?.scenarioId ?? null,
+      scenarioId: resolveMonitorScenarioId(
+        serialized.monitorConfig?.scenarioId ?? null,
+      ),
     },
     faultInjection: {
       ...serialized.faultInjection,
