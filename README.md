@@ -2,7 +2,7 @@
 
 Qualify the `causal-order` package stack under transport faults, downstream outages, dedupe bypass, buffered recovery, and replay. `@causal-order/testing` drives installed packages, records operational evidence, and produces scenario-aware verdicts.
 
-Published package version: `v0.3.0`
+Published package version: `v0.3.1`
 
 ## Stack Position
 
@@ -36,15 +36,13 @@ npm install @causal-order/testing @causal-order/transport @causal-order/dedupe c
 
 - Node.js `>=22.13.0`
 - ESM-only output
-- CI qualification on Node 22 and Node 24
-- Node 24 release/publish runtime
 
 | Package | Qualified line | Role |
 | --- | --- | --- |
 | `causal-order` | `1.0.x` | causal ordering runtime |
 | `@causal-order/dedupe` | `1.2.x` | structured duplicate filtering |
-| `@causal-order/monitor` | `0.5.x` | optional buffering, routing, and replay |
-| `@causal-order/transport` | `>=0.1.2 <0.2.0` | transport runtime and testing adapter |
+| `@causal-order/monitor` | `0.6.x` | optional buffering, routing, and replay |
+| `@causal-order/transport` | `>=0.2.0 <0.3.0` | acknowledged transport runtime and bounded-stop testing adapter |
 
 ## When to Use It
 
@@ -54,7 +52,7 @@ Use this package to:
 - inject transport, dedupe, and causal-order outages
 - verify monitor routing, buffering, replay, and retry behavior
 - distinguish expected degraded operation from contract failure
-- retain artifacts for operational inspection and release qualification
+- retain artifacts for operational inspection and contract verification
 
 ### When Not to Use It
 
@@ -98,6 +96,16 @@ causal-order-testing-runtime-rejoin \
 ```
 
 Artifacts are written under `artifacts/runs/` in the caller's working directory unless `--output-dir` is supplied.
+
+### `v0.3.1` shutdown contract
+
+Adapter runs stop in a defined order. The harness stops workload ingress, waits for `HarnessAdapter.stop()` to complete its transport callback barrier, reconciles monitor recovery to terminal state, drains lifecycle observation, closes and drains causal ordering, and only then derives the final verdict.
+
+Callbacks accepted while `HarnessAdapter.stop()` is pending remain valid and are processed. After that promise resolves, the adapter must not issue another event, peer-state, or error callback. A callback after the barrier is a contract failure rather than silently changing final evidence.
+
+Successful monitor-aware completion requires no pending monitor rows or tracked monitor operations, a drained lifecycle queue, settled ordering, and final evidence captured after those barriers.
+
+`summary.json` records structured shutdown evidence, including phase and milestone history, callback-boundary and terminal counters, interruption state, and retained primary or cleanup failures. The complete contract and field interpretation are documented in the [integration reference](https://github.com/GazaliAhmad/causal-order-test/blob/main/docs/integration-reference.md).
 
 ## Monitor contracts
 
@@ -178,7 +186,8 @@ Adapter runs write a scenario-aware verdict to `summary.json`:
 | `fail_contract` | execution completed but required routing, replay, drain, dedupe, or ordering evidence was missing or violated |
 | `invalid_run` | execution failed or was interrupted before contract validation completed |
 
-`fail_contract` produces a non-zero process exit while preserving run artifacts.
+`fail_contract` and `invalid_run` produce a non-zero process exit while
+preserving run artifacts and shutdown evidence.
 
 Structured dedupe evidence records decision reasons and identity sources from `@causal-order/dedupe@1.2.x`. Monitor summaries can also include versioned operator, capacity, and lifecycle snapshots, lifecycle-flush status, replay evidence, and bounded monitor-operation metrics.
 
@@ -245,12 +254,10 @@ Focused exports:
 
 The CLI runtime modules are package executables, not import-first public modules.
 
-## Integration and package history
+## Integration and release history
 
 - [Integration reference](https://github.com/GazaliAhmad/causal-order-test/blob/main/docs/integration-reference.md)
 - [Changelog](https://github.com/GazaliAhmad/causal-order-test/blob/main/CHANGELOG.md)
-- [Roadmap](https://github.com/GazaliAhmad/causal-order-test/blob/main/ROADMAP.md)
-- [Contributing](https://github.com/GazaliAhmad/causal-order-test/blob/main/CONTRIBUTING.md)
 
 The integration reference retains the detailed adapter contract, runtime ownership, artifact interpretation, transport workflow, monitor scenario catalog, and operational notes that previously lived in this README.
 

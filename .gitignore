@@ -3,3 +3,4 @@ node_modules/
 artifacts/
 .tmp-smoke-artifacts/
 .local/
+.causal-order-monitor/

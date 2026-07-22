@@ -1,6 +1,6 @@
 # Roadmap
 
-## Current Release: `v0.3.0` Stack Contract
+## Current Release: `v0.3.1` Shutdown and Stack Contract
 
 ### Goal
 
@@ -19,12 +19,16 @@ The monitor stage is optional for baseline runs and required for monitor-aware s
 ### Release scope
 
 - require Node `>=22.13.0` and run CI on Node 22 and Node 24
-- qualify `causal-order@1.0.x`, `@causal-order/dedupe@1.2.x`, `@causal-order/monitor@0.5.x`, and `@causal-order/transport@0.1.3`, while retaining compatibility with transport `>=0.1.2 <0.2.0`
+- qualify `causal-order@1.0.x`, `@causal-order/dedupe@1.2.x`, `@causal-order/monitor@0.6.x`, and `@causal-order/transport@0.2.x`
 - capture structured dedupe decisions without filtering a delivery twice
 - preserve published monitor scenario names through explicit compatibility aliases
 - distinguish expected dedupe-bypass degradation from replay-through-dedupe recovery
 - make scenario contract failures produce non-zero exits while retaining artifacts
 - serialize and bound harness-owned monitor operations before shutdown
+- stop ingress and await the transport callback barrier before terminal monitor recovery
+- reconcile monitor recovery to empty before lifecycle and ordering drain
+- derive the final verdict only after transport, monitor, lifecycle, and ordering reach terminal state
+- retain bounded, phase-specific evidence for timeout, no-progress, and callback-after-stop failures
 - capture versioned monitor operator, capacity, and lifecycle evidence
 - validate admission, capacity refusal, lifecycle isolation, restart, and replay through the installed stack
 - validate the packed testing artifact from a clean ESM consumer
@@ -37,8 +41,12 @@ The monitor stage is optional for baseline runs and required for monitor-aware s
 - protective refusal is not reported as acceptance
 - required pending work drains before downstream shutdown
 - deterministic installed-stack and packed-consumer gates pass
+- late delivery during transport stop is recovered without loss, post-stop mutation, or premature queue closure
+- all positive non-bypass scenarios finish with sent equal to received and generated unique equal to ordered
+- monitor rows, tracked operations, and lifecycle queue depth finish at zero
+- the intentional negative control exits non-zero for its defined contract reason
 - CI passes on Node 22 and Node 24; the single npm publish job runs on Node 24
-- README, changelog, package metadata, lockfile, profiles, and artifacts agree on `0.3.0`
+- README, roadmap, changelog, package metadata, lockfile, profiles, and artifacts agree on `0.3.1`
 
 ## Following Iteration: Stricter Memory Model
 

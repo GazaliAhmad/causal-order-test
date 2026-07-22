@@ -12,7 +12,7 @@ export interface MonitorScenarioSnapshot {
 }
 
 export interface MonitorOutageController {
-  tick(): Promise<MonitorScenarioSnapshot | null>;
+  tick(options?: { reconcile?: boolean }): Promise<MonitorScenarioSnapshot | null>;
 }
 
 export function createMonitorOutageController(options: {
@@ -44,7 +44,7 @@ export function createMonitorOutageController(options: {
     {};
 
   return {
-    async tick(): Promise<MonitorScenarioSnapshot | null> {
+    async tick(tickOptions = {}): Promise<MonitorScenarioSnapshot | null> {
       const elapsedMs = options.elapsedMs();
       const snapshot = resolveMonitorScenarioSnapshot({
         scenarioId,
@@ -83,6 +83,7 @@ export function createMonitorOutageController(options: {
       if (
         snapshot.dedupe === "online" &&
         snapshot.causalOrder === "online" &&
+        tickOptions.reconcile !== false &&
         typeof options.monitorAdapter.reconcileRecovery === "function"
       ) {
         await options.monitorAdapter.reconcileRecovery(
