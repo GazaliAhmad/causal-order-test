@@ -30,15 +30,15 @@ The published package declares those stack packages as peer dependencies. For lo
 
 ## Publishing Expectations
 
-- CI should pass on the default branch before publishing.
-- Releases publish through GitHub Releases and the repo's GitHub Actions workflow.
+- CI must pass on Node 22 and Node 24 on the default branch before publishing.
+- Releases publish through GitHub Releases and the repository's GitHub Actions workflow; npm is not published manually from a development branch.
 - The package metadata assumes the GitHub repo is `https://github.com/GazaliAhmad/causal-order-test`.
 - The npm package name is `@causal-order/testing`.
-- The current release target is `v0.3.0`, and the package version in `package.json` and `package-lock.json` should match before the GitHub Release is published.
+- The current release target is `v0.3.1`, and the package version, lockfile, README, roadmap, and changelog must already describe the final `v0.3.1` release before merge and tagging.
 - Publishing is intended to use npm Trusted Publisher with GitHub Actions OIDC rather than an `NPM_TOKEN` secret.
-- The publish workflow currently runs on `ubuntu-latest` with `actions/checkout@v6`, `actions/setup-node@v6`, and Node 24.
+- The publish workflow is a single Node 24 job so one GitHub Release produces one npm publication attempt.
 - Release validation should include `npm run ci`, `npm run pack:check`, `npm run publish:dry-run`, or the combined `npm run release:check`.
-- A practical release flow for `v0.3.0` is: update the changelog, run `npm run release:check`, push the versioned commit, then publish a GitHub Release tagged `v0.3.0` so `.github/workflows/publish.yml` can publish that exact revision to npm.
+- The `v0.3.1` release flow is: finish the final versioned metadata on `release/0.3.1`, run the release gates, merge that exact revision to `main`, tag it `v0.3.1`, and create the GitHub Release so `.github/workflows/publish.yml` publishes that immutable revision to npm.
 - The key repo files are:
 - [`CI workflow`](https://github.com/GazaliAhmad/causal-order-test/blob/main/.github/workflows/ci.yml)
 - [`Publish workflow`](https://github.com/GazaliAhmad/causal-order-test/blob/main/.github/workflows/publish.yml)

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -42,8 +42,8 @@ try {
       tarballPath,
       "causal-order@1.0.0",
       "@causal-order/dedupe@1.2.0",
-      "@causal-order/monitor@0.5.0",
-      "@causal-order/transport@0.1.3",
+      "@causal-order/monitor@0.6.0",
+      "@causal-order/transport@0.2.0",
     ],
     temporaryRoot,
   );
@@ -60,10 +60,11 @@ try {
       "utf8",
     ),
   );
-  assert.equal(installedManifest.version, "0.3.0");
+  assert.equal(installedManifest.version, "0.3.1");
   assert.deepEqual(installedManifest.engines, { node: ">=22.13.0" });
 
   run(process.execPath, [join(temporaryRoot, "consumer.mjs")], temporaryRoot);
+  await runPackedShutdownContract(temporaryRoot);
   process.stdout.write(
     `Packed stack contract passed for ${fileName} on ${process.version}.\n`,
   );
@@ -76,11 +77,13 @@ try {
   });
 }
 
-function run(command, args, cwd) {
+function run(command, args, cwd, options = {}) {
   const result = spawnSync(command, args, {
     cwd,
     encoding: "utf8",
     shell: false,
+    env: options.env ?? process.env,
+    timeout: options.timeout,
   });
   if (result.status !== 0) {
     throw new Error(
@@ -88,6 +91,88 @@ function run(command, args, cwd) {
     );
   }
   return result;
+}
+
+async function runPackedShutdownContract(consumerRoot) {
+  const adapterPath = join(consumerRoot, "delayed-stop-adapter.mjs");
+  const pipelinePath = join(consumerRoot, "delayed-stop-pipeline.mjs");
+  await writeFile(
+    adapterPath,
+    await readFile(
+      join(repoRoot, "scripts", "fixtures", "delayed-stop-adapter.mjs"),
+      "utf8",
+    ),
+    "utf8",
+  );
+  await writeFile(
+    pipelinePath,
+    await readFile(
+      join(repoRoot, "scripts", "fixtures", "delayed-stop-pipeline.mjs"),
+      "utf8",
+    ),
+    "utf8",
+  );
+  const outputDir = join(consumerRoot, "packed-shutdown-runs");
+  const runtimePath = join(
+    consumerRoot,
+    "node_modules",
+    "@causal-order",
+    "testing",
+    "bin",
+    "causal-order-testing-adapter-runtime.js",
+  );
+  run(
+    process.execPath,
+    [
+      runtimePath,
+      "--adapter",
+      adapterPath,
+      "--pipeline",
+      pipelinePath,
+      "--monitor",
+      "--duration",
+      "3m",
+      "--time-scale",
+      "120",
+      "--events-per-second",
+      "4",
+      "--report-every",
+      "3m",
+      "--max-tail-drain",
+      "1m",
+      "--profile",
+      "monitor-order-outage",
+      "--monitor-scenario",
+      "monitor-order-outage",
+      "--output-dir",
+      outputDir,
+      "--run-name",
+      "packed-late-unique",
+    ],
+    consumerRoot,
+    {
+      timeout: 10_000,
+      env: {
+        ...process.env,
+        CAUSAL_ORDER_TESTING_SHUTDOWN_CASE: "late-unique",
+      },
+    },
+  );
+  const entries = await readdir(outputDir, { withFileTypes: true });
+  const runEntry = entries.find((entry) => entry.isDirectory());
+  assert.ok(runEntry, "Packed shutdown contract did not create a run directory");
+  const runDir = join(outputDir, runEntry.name);
+  const summary = JSON.parse(
+    await readFile(join(runDir, "summary.json"), "utf8"),
+  );
+  assert.equal(summary.outcome.verdict, "pass");
+  assert.equal(summary.simulation.sent, summary.transport.receivedEvents);
+  assert.equal(summary.stream.orderedEvents, summary.simulation.generated);
+  assert.equal(summary.monitor.pendingRows, 0);
+  assert.equal(summary.monitor.operationTracker.pendingOperations, 0);
+  assert.equal(summary.monitor.lifecycleSnapshot.queueDepth, 0);
+  assert.equal(summary.monitor.lifecycleFlush.status, "drained");
+  assert.equal(summary.shutdown.phase, "resources_closed");
 }
 
 function runNpm(args, cwd) {

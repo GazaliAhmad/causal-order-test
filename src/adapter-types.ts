@@ -29,6 +29,11 @@ export interface HarnessAdapterOptions {
 
 export interface HarnessAdapter {
   start(): Promise<void>;
+  /**
+   * Stops ingress and settles only after all transport callbacks have quiesced.
+   * Event, peer-state, and error callbacks remain valid while this promise is
+   * pending; no new callback may be issued after it resolves.
+   */
   stop(): Promise<void>;
   send(event: SimulationEvent): Promise<void>;
   onEvent(

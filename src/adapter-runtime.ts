@@ -22,6 +22,13 @@ import {
 import { createMonitorOutageController } from "./monitor-faults.js";
 import { resolveMonitorScenario } from "./monitor-scenarios.js";
 import { loadHarnessPipeline } from "./pipeline-loader.js";
+import {
+  ShutdownCoordinator,
+  TerminalDrainError,
+  type LifecycleTerminalEvidence,
+  type MonitorTerminalEvidence,
+  type ShutdownMilestone,
+} from "./shutdown-coordinator.js";
 import type {
   HarnessClockAdapter,
   HarnessDedupeAdapter,
@@ -33,6 +40,10 @@ import type {
 } from "./adapter-types.js";
 
 type JsonRecord = Record<string, any>;
+
+const SHUTDOWN_TRACE_SYMBOL = Symbol.for(
+  "@causal-order/testing/shutdown-contract-trace",
+);
 
 function stringifyJson(value: unknown): string {
   return JSON.stringify(value, (_key, currentValue) =>
@@ -79,6 +90,7 @@ type RecentEvent = {
 
 type PendingTracker = {
   current: number;
+  firstFailure: unknown | null;
 };
 
 class AsyncOperationTracker {
@@ -114,9 +126,7 @@ class AsyncOperationTracker {
     await this.#tail;
 
     if (this.#firstFailure !== null) {
-      const failure = this.#firstFailure;
-      this.#firstFailure = null;
-      throw failure;
+      throw this.#firstFailure;
     }
   }
 
@@ -125,6 +135,7 @@ class AsyncOperationTracker {
       pendingOperations: this.#pendingCount,
       maxPendingOperations: this.#maxPendingCount,
       operationLimit: this.limit,
+      hasFailure: this.#firstFailure === null ? 0 : 1,
     };
   }
 }
@@ -365,10 +376,23 @@ async function main(): Promise<void> {
   const recentGlobal: RecentEvent[] = [];
   const completedNodes = new Set<string>();
   const scheduledTimeouts = new Set<NodeJS.Timeout>();
-  const pendingTracker: PendingTracker = { current: 0 };
+  const pendingTracker: PendingTracker = { current: 0, firstFailure: null };
 
   let heartbeatTimer: NodeJS.Timeout | null = null;
   let stopRequested = false;
+  let transportCallbackBoundary: "open" | "closed" | "unsafe" = "open";
+  let transportCallbackViolation: Error | null = null;
+  let interruptionSignal: "SIGINT" | "SIGTERM" | null = null;
+
+  const acceptTransportCallback = (): boolean => {
+    if (transportCallbackBoundary === "open") {
+      return true;
+    }
+    transportCallbackViolation ??= new Error(
+      "Transport callback occurred after the stop barrier",
+    );
+    return false;
+  };
 
   for (const nodeId of runtimeConfig.nodeIds) {
     const state: NodeState = {
@@ -399,14 +423,24 @@ async function main(): Promise<void> {
     summary.transport.nodeStats[nodeId] = state.stats;
   }
 
-  process.once("SIGINT", () => {
+  const requestStop = (signal: "SIGINT" | "SIGTERM") => {
+    if (stopRequested) {
+      return;
+    }
     stopRequested = true;
-  });
-  process.once("SIGTERM", () => {
-    stopRequested = true;
-  });
+    interruptionSignal = signal;
+    if (summary.shutdown) {
+      summary.shutdown.interruptionRequested = true;
+      summary.shutdown.interruptionSignal = signal;
+    }
+  };
+  process.once("SIGINT", () => requestStop("SIGINT"));
+  process.once("SIGTERM", () => requestStop("SIGTERM"));
 
   adapter.onEvent((event) => {
+    if (!acceptTransportCallback()) {
+      return;
+    }
     const ingestedAt = clock.simulationNowMs();
     summary.transport.receivedEvents += 1;
     countInto(summary.transport.receivedByNode, event.nodeId);
@@ -433,6 +467,9 @@ async function main(): Promise<void> {
   });
 
   adapter.onPeerState((state) => {
+    if (!acceptTransportCallback()) {
+      return;
+    }
     if (state.status === "connected") {
       summary.transport.connectedNodes[state.peerId] = true;
     }
@@ -471,6 +508,9 @@ async function main(): Promise<void> {
   });
 
   adapter.onError((error) => {
+    if (!acceptTransportCallback()) {
+      return;
+    }
     summary.transport.errors += 1;
     appendAnomalyRecord(runtimeConfig, summary, {
       timestampIso: new Date().toISOString(),
@@ -554,6 +594,133 @@ async function main(): Promise<void> {
       }
     }
   })();
+  // Failure is observed and recorded by terminal orchestration; attach a
+  // handler immediately so an early stream rejection is not process-global.
+  void orderingPromise.catch(() => {});
+
+  summary.shutdown = {
+    phase: "running",
+    phases: ["running"],
+    milestones: [],
+    completedPhases: [],
+    lastCompletedPhase: null,
+    transportReceivedAtBarrier: null,
+    transportCallbackBoundary: "open",
+    orderedAtDrain: null,
+    verdictDerived: false,
+    resourcesClosed: false,
+    interruptionRequested: stopRequested,
+    interruptionSignal,
+    primaryFailure: null,
+    primaryFailurePhase: null,
+    errors: [],
+    errorLimit: 16,
+    shutdownTimeoutMs: Math.max(
+      1_000,
+      Math.ceil(Number(runtimeConfig.maxTailDrainMs) / runtimeConfig.timeScale) +
+        1_000,
+    ),
+    noProgressPassLimit: 3,
+  };
+
+  const captureMonitorEvidence = (evidence: MonitorTerminalEvidence) => {
+    summary.monitor.lastSnapshot = evidence.snapshot;
+    summary.monitor.lastReplaySnapshot = evidence.replaySnapshot;
+    summary.monitor.replayState = String(
+      evidence.replaySnapshot.state ?? "unknown",
+    );
+    summary.monitor.operatorSnapshot = evidence.operatorSnapshot;
+    summary.monitor.capacitySnapshot =
+      monitorAdapter?.getCapacitySnapshot?.() ?? null;
+    summary.monitor.operationTracker = monitorOperations.getSnapshot();
+  };
+
+  const captureLifecycleEvidence = (evidence: LifecycleTerminalEvidence) => {
+    summary.monitor.lifecycleFlush = evidence.flush;
+    summary.monitor.lifecycleSnapshot = evidence.snapshot;
+  };
+
+  const recordShutdownMilestone = (milestone: ShutdownMilestone) => {
+    summary.shutdown.milestones.push(milestone);
+    appendLifecycleEvent(runtimeConfig, clock, "adapter_shutdown_milestone", {
+      milestone,
+    });
+    const trace = (globalThis as Record<PropertyKey, any>)[
+      SHUTDOWN_TRACE_SYMBOL
+    ];
+    if (typeof trace?.record === "function") {
+      trace.record(milestone);
+    }
+  };
+
+  const shutdownCoordinator = new ShutdownCoordinator({
+    adapter,
+    monitorAdapter,
+    monitorOperations,
+    eventQueue,
+    orderingPromise,
+    shutdownTimeoutMs: Math.max(
+      1_000,
+      Math.ceil(Number(runtimeConfig.maxTailDrainMs) / runtimeConfig.timeScale) +
+        1_000,
+    ),
+    replayBatchSize: runtimeConfig.monitorConfig.replayBatchSize,
+    simulationNowMs: clock.simulationNowMs,
+    timeScale: runtimeConfig.timeScale,
+    drainIngress: async () => {
+      await waitForDrain(
+        () => pendingTracker.current === 0,
+        Math.max(
+          1_000,
+          Math.ceil(
+            Number(runtimeConfig.maxTailDrainMs) / runtimeConfig.timeScale,
+          ) + 1_000,
+        ),
+        "pending adapter deliveries to drain",
+      );
+      if (pendingTracker.firstFailure !== null) {
+        throw pendingTracker.firstFailure;
+      }
+    },
+    stopPeriodicRecovery: () => {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    },
+    markTransportCallbackBoundaryClosed: () => {
+      transportCallbackBoundary = "closed";
+      summary.shutdown.transportCallbackBoundary = "closed";
+    },
+    markTransportCallbackBoundaryUnsafe: () => {
+      transportCallbackBoundary = "unsafe";
+      summary.shutdown.transportCallbackBoundary = "unsafe";
+    },
+    getTransportCallbackViolation: () => transportCallbackViolation,
+    observeRecoveryHealth: async () => {
+      await monitorOutageController?.tick({ reconcile: false });
+    },
+    captureTransportEvidence: () => {
+      summary.shutdown.transportReceivedAtBarrier =
+        summary.transport.receivedEvents;
+    },
+    captureMonitorEvidence,
+    captureLifecycleEvidence,
+    captureOrderingEvidence: () => {
+      summary.shutdown.orderedAtDrain = summary.stream.orderedEvents;
+    },
+    onPhase: (phase) => {
+      summary.shutdown.phase = phase;
+      summary.shutdown.phases.push(phase);
+      summary.shutdown.completedPhases = shutdownCoordinator.completedPhases;
+      summary.shutdown.lastCompletedPhase =
+        shutdownCoordinator.lastCompletedPhase;
+      appendLifecycleEvent(runtimeConfig, clock, "adapter_shutdown_phase", {
+        phase,
+      });
+    },
+    onMilestone: recordShutdownMilestone,
+  });
 
   log(
     [
@@ -569,6 +736,35 @@ async function main(): Promise<void> {
   appendLifecycleEvent(runtimeConfig, clock, "adapter_runtime_started", {
     adapterModule,
   });
+
+  const recordedShutdownFailures = new Set<unknown>();
+  const recordPrimaryFailure = (error: unknown) => {
+    if (summary.shutdown.primaryFailure !== null) {
+      recordSecondaryFailure(error);
+      return;
+    }
+    const evidence = serializeShutdownFailure(error, shutdownCoordinator.phase);
+    summary.shutdown.primaryFailure = evidence;
+    summary.shutdown.primaryFailurePhase = evidence.phase;
+    summary.outcome.failure = evidence;
+    recordedShutdownFailures.add(error);
+  };
+  const recordSecondaryFailure = (error: unknown) => {
+    if (recordedShutdownFailures.has(error)) {
+      return;
+    }
+    recordedShutdownFailures.add(error);
+    if (summary.shutdown.errors.length >= summary.shutdown.errorLimit) {
+      return;
+    }
+    summary.shutdown.errors.push(
+      serializeShutdownFailure(error, shutdownCoordinator.phase),
+    );
+  };
+
+  let summaryFinalized = false;
+  let monitorSummaryWritten = false;
+  let summaryWritten = false;
 
   try {
     await adapter.start();
@@ -622,92 +818,187 @@ async function main(): Promise<void> {
       ),
     );
 
-    await waitForDrain(
-      () => pendingTracker.current === 0,
-      Math.max(1000, Math.ceil(Number(runtimeConfig.maxTailDrainMs) / runtimeConfig.timeScale) + 1000),
-      "pending adapter deliveries to drain",
-    );
-
+    await shutdownCoordinator.runToEvidenceReady();
+    summary.outcome.status = stopRequested ? "interrupted" : "completed";
+  } catch (error) {
+    summary.outcome.status = stopRequested ? "interrupted" : "failed";
+    recordPrimaryFailure(error);
+  } finally {
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
     }
-    await adapter.stop();
-    await monitorOperations.drain();
 
-    eventQueue.close();
-    await orderingPromise;
-    summary.outcome.status = stopRequested ? "interrupted" : "completed";
-  } catch (error) {
-    summary.outcome.status = "failed";
-    summary.outcome.failure = serializeError(error);
-    throw error;
-  } finally {
-    if (heartbeatTimer) {
-      clearInterval(heartbeatTimer);
+    if (shutdownCoordinator.phase !== "evidence_finalizing") {
+      summary.shutdown.cancelledScheduledSends = scheduledTimeouts.size;
+      for (const timeout of scheduledTimeouts) {
+        clearTimeout(timeout);
+      }
+      pendingTracker.current = Math.max(
+        0,
+        pendingTracker.current - scheduledTimeouts.size,
+      );
+      scheduledTimeouts.clear();
     }
 
-    for (const timeout of scheduledTimeouts) {
-      clearTimeout(timeout);
+    const evidenceReady = shutdownCoordinator.phase === "evidence_finalizing";
+    if (!evidenceReady) {
+      try {
+        const cleanup = await shutdownCoordinator.runFailureCleanup();
+        summary.shutdown.cleanup = {
+          transportStopped: cleanup.transportStopped,
+          monitorOperationsDrained: cleanup.monitorOperationsDrained,
+          lifecycleDrained: cleanup.lifecycleDrained,
+          orderingSettled: cleanup.orderingSettled,
+        };
+        for (const error of cleanup.errors) {
+          recordSecondaryFailure(error);
+        }
+      } catch (error) {
+        recordSecondaryFailure(error);
+      }
     }
 
-    await Promise.allSettled([monitorOperations.drain()]);
-    eventQueue.close();
-    await Promise.allSettled([orderingPromise, adapter.stop()]);
-    summary.dedupe = dedupeGate.getStats();
+    summary.shutdown.completedPhases = shutdownCoordinator.completedPhases;
+    summary.shutdown.lastCompletedPhase =
+      shutdownCoordinator.lastCompletedPhase;
+    summary.shutdown.phase = shutdownCoordinator.phase;
+    summary.shutdown.pendingScheduledSends = pendingTracker.current;
+    summary.shutdown.operationTracker = monitorOperations.getSnapshot();
+
+    try {
+      summary.dedupe = dedupeGate.getStats();
+    } catch (error) {
+      recordSecondaryFailure(error);
+    }
     summary.monitor.operationTracker = monitorOperations.getSnapshot();
     if (monitorAdapter) {
-      summary.monitor.lastSnapshot = monitorAdapter.getSnapshot();
-      summary.monitor.lastReplaySnapshot = monitorAdapter.getReplaySnapshot();
-      summary.monitor.operatorSnapshot =
-        monitorAdapter.getOperatorSnapshot?.() ?? null;
-      summary.monitor.capacitySnapshot =
-        monitorAdapter.getCapacitySnapshot?.() ?? null;
-      if (monitorAdapter.flushLifecycle) {
-        const [flushResult] = await Promise.allSettled([
-          monitorAdapter.flushLifecycle(1_000n),
-        ]);
-        summary.monitor.lifecycleFlush =
-          flushResult.status === "fulfilled"
-            ? flushResult.value
-            : {
-                status: "failed",
-                error: serializeError(flushResult.reason),
-              };
+      if (!evidenceReady) {
+        try {
+          captureMonitorEvidence({
+            snapshot: monitorAdapter.getSnapshot(),
+            replaySnapshot: monitorAdapter.getReplaySnapshot(),
+            operatorSnapshot: monitorAdapter.getOperatorSnapshot?.() ?? null,
+          });
+          summary.monitor.lifecycleSnapshot =
+            monitorAdapter.getLifecycleSnapshot?.() ??
+            summary.monitor.lifecycleSnapshot;
+        } catch (error) {
+          recordSecondaryFailure(error);
+        }
       }
-      summary.monitor.lifecycleSnapshot =
-        monitorAdapter.getLifecycleSnapshot?.() ?? null;
     }
-    finalizeSummary(summary, clock, runtimeConfig, stopRequested);
-    appendHeartbeat(runtimeConfig, summary, clock, dedupeGate, completedNodes.size, "final");
+
+    if (!summaryFinalized) {
+      finalizeSummary(summary, clock, runtimeConfig, stopRequested);
+      summaryFinalized = true;
+    }
+    try {
+      if (evidenceReady) {
+        shutdownCoordinator.markVerdictDerived();
+      } else {
+        shutdownCoordinator.markFailureVerdictDerived();
+      }
+      summary.shutdown.verdictDerived = true;
+    } catch (error) {
+      recordSecondaryFailure(error);
+      shutdownCoordinator.markFailureVerdictDerived();
+      summary.shutdown.verdictDerived = true;
+    }
+
+    try {
+      appendHeartbeat(runtimeConfig, summary, clock, dedupeGate, completedNodes.size, "final");
+    } catch (error) {
+      recordSecondaryFailure(error);
+    }
     if (monitorAdapter) {
-      appendMonitorHeartbeat(
-        runtimeConfig,
-        clock,
-        summary,
-        completedNodes.size,
-        monitorAdapter,
-        "final",
-      );
-      writeFileSync(
-        runtimeConfig.artifacts.monitorSummaryPath,
-        `${stringifyJson(summary.monitor)}\n`,
-        "utf8",
-      );
-      monitorAdapter.close();
+      try {
+        appendMonitorHeartbeat(
+          runtimeConfig,
+          clock,
+          summary,
+          completedNodes.size,
+          monitorAdapter,
+          "final",
+        );
+      } catch (error) {
+        recordSecondaryFailure(error);
+      }
+      if (!monitorSummaryWritten) {
+        try {
+          writeFileSync(
+            runtimeConfig.artifacts.monitorSummaryPath,
+            `${stringifyJson(summary.monitor)}\n`,
+            "utf8",
+          );
+          monitorSummaryWritten = true;
+        } catch (error) {
+          recordSecondaryFailure(error);
+        }
+      }
     }
-    dedupeGate.destroy();
-    writeFileSync(
-      runtimeConfig.artifacts.summaryPath,
-      `${stringifyJson(summary)}\n`,
-      "utf8",
-    );
-    if (summary.outcome.verdict === "fail_contract") {
+
+    const closeDependencies = () => {
+      try {
+        monitorAdapter?.close();
+      } catch (error) {
+        recordSecondaryFailure(error);
+      }
+      try {
+        dedupeGate.destroy();
+      } catch (error) {
+        recordSecondaryFailure(error);
+      }
+    };
+    try {
+      if (evidenceReady) {
+        await shutdownCoordinator.closeResources(closeDependencies);
+      } else {
+        await shutdownCoordinator.closeResourcesForFailureCleanup(
+          closeDependencies,
+        );
+      }
+      summary.shutdown.resourcesClosed = true;
+    } catch (error) {
+      recordSecondaryFailure(error);
+    }
+
+    summary.shutdown.completedPhases = shutdownCoordinator.completedPhases;
+    summary.shutdown.lastCompletedPhase =
+      shutdownCoordinator.lastCompletedPhase;
+    summary.shutdown.phase = shutdownCoordinator.phase;
+    summary.shutdown.finishedLifecycleScope =
+      "harness artifact after monitor lifecycle flush";
+    try {
+      appendLifecycleEvent(runtimeConfig, clock, "adapter_runtime_finished", {
+        status: summary.outcome.status,
+      });
+    } catch (error) {
+      recordSecondaryFailure(error);
+    }
+
+    if (!summaryWritten) {
+      try {
+        writeFileSync(
+          runtimeConfig.artifacts.summaryPath,
+          `${stringifyJson(summary)}\n`,
+          "utf8",
+        );
+        summaryWritten = true;
+      } catch (error) {
+        recordSecondaryFailure(error);
+        process.stderr.write("Failed to write final adapter-runtime summary.\n");
+      }
+    }
+
+    if (
+      summary.outcome.status !== "completed" ||
+      summary.outcome.verdict === "fail_contract" ||
+      summary.outcome.verdict === "invalid_run" ||
+      !summaryWritten
+    ) {
       process.exitCode = 1;
     }
-    appendLifecycleEvent(runtimeConfig, clock, "adapter_runtime_finished", {
-      status: summary.outcome.status,
-    });
     log(
       [
         `completed status=${summary.outcome.status}`,
@@ -872,6 +1163,7 @@ function scheduleSend({
           summary.simulation.duplicatesInjected += 1;
         }
       } catch (error) {
+        pendingTracker.firstFailure ??= error;
         summary.transport.errors += 1;
         appendAnomalyRecord(runtimeConfig, summary, {
           timestampIso: new Date().toISOString(),
@@ -1787,6 +2079,34 @@ function serializeError(error: unknown): JsonRecord {
     name: "Error",
     message: String(error),
     stack: null,
+  };
+}
+
+function serializeShutdownFailure(
+  error: unknown,
+  fallbackPhase: string,
+): JsonRecord {
+  if (error instanceof TerminalDrainError) {
+    return {
+      phase: error.phase,
+      name: error.name,
+      code: error.code,
+      message: error.message,
+      state: error.state,
+    };
+  }
+  return {
+    phase: fallbackPhase,
+    name: error instanceof Error ? error.name : "Error",
+    code:
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      typeof error.code === "string"
+        ? error.code
+        : null,
+    message: `adapter runtime failed during ${fallbackPhase}`,
+    state: {},
   };
 }
 

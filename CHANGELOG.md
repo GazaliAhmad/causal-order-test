@@ -2,6 +2,16 @@
 
 All notable changes to `@causal-order/testing` will be documented in this file.
 
+## 0.3.1
+
+- Ordered shutdown so ingress and the transport callback barrier complete before terminal monitor recovery, lifecycle draining, ordering closure, evidence capture, and verdict derivation.
+- Added bounded recovery/no-progress handling and evidence-preserving failure cleanup without weakening pending-row or generated-versus-ordered assertions.
+- Added deterministic coverage for delivery during transport stop, terminal monitor reconciliation, post-stop callback violations, shutdown phase ordering, and failure propagation.
+- Updated the supported transport line to `0.2.x`, whose acknowledged-delivery and bounded-stop contract is required for exact end-to-end drain qualification.
+- Updated the supported monitor line to `0.6.x` and qualified the clean dependency graph with monitor `0.6.0`, transport `0.2.0`, dedupe `1.2.0`, and core `1.0.x`.
+- Added structured shutdown evidence to adapter summaries, including phase and milestone history, transport-barrier counters, terminal monitor and ordering state, interruption details, and retained cleanup failures.
+- Expanded packed-stack qualification across healthy, transport-outage, dedupe-bypass, order-outage, dual-outage, replay-retry, and intentional negative-control scenarios on Node 22 and Node 24.
+
 ## 0.3.0
 
 - Raised the runtime floor to Node `>=22.13.0`, updated CI to Node 22 and Node 24 LTS, and aligned development with monitor `0.5.x` and built-in `node:sqlite`.
