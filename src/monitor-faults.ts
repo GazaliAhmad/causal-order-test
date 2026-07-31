@@ -1,12 +1,16 @@
 import type { RuntimeMonitorConfig } from "./deployment-common.js";
 import type { HarnessMonitorAdapter } from "./pipeline-types.js";
-import { resolveMonitorScenario } from "./monitor-scenarios.js";
+import {
+  monitorScenarioIncludesTransport,
+  resolveMonitorScenario,
+} from "./monitor-scenarios.js";
 
-type ControlledMonitorComponent = "dedupe" | "causal-order";
+type ControlledMonitorComponent = "transport" | "dedupe" | "causal-order";
 type ControlledMonitorState = "online" | "offline";
 
 export interface MonitorScenarioSnapshot {
   label: string;
+  transport: ControlledMonitorState;
   dedupe: ControlledMonitorState;
   causalOrder: ControlledMonitorState;
 }
@@ -22,6 +26,7 @@ export function createMonitorOutageController(options: {
   durationMs: bigint;
   steadyForMs: bigint;
   now: () => bigint;
+  setTransportState?: (state: ControlledMonitorState) => Promise<void>;
   onTransition?: (
     component: ControlledMonitorComponent,
     state: ControlledMonitorState,
@@ -39,6 +44,11 @@ export function createMonitorOutageController(options: {
   }
 
   const scenarioId = scenario.id;
+  if (monitorScenarioIncludesTransport(scenario) && !options.setTransportState) {
+    throw new Error(
+      `${scenarioId} requires an adapter that implements published transport fault control`,
+    );
+  }
 
   const lastState: Partial<Record<ControlledMonitorComponent, ControlledMonitorState>> =
     {};
@@ -52,6 +62,17 @@ export function createMonitorOutageController(options: {
         durationMs: options.durationMs,
         steadyForMs: options.steadyForMs,
       });
+
+      if (lastState.transport !== snapshot.transport) {
+        await options.setTransportState?.(snapshot.transport);
+        options.onTransition?.(
+          "transport",
+          snapshot.transport,
+          snapshot,
+          elapsedMs,
+        );
+        lastState.transport = snapshot.transport;
+      }
 
       for (const component of ["dedupe", "causal-order"] as const) {
         const desiredState =
@@ -113,15 +134,23 @@ function resolveMonitorScenarioSnapshot(input: {
 
   switch (scenario.kind) {
     case "healthy":
-    case "transport_outage":
       return {
         label: scenario.kind,
+        transport: "online",
+        dedupe: "online",
+        causalOrder: "online",
+      };
+    case "transport_outage":
+      return {
+        label: inOutage ? "transport_outage" : "healthy_or_recovery",
+        transport: inOutage ? "offline" : "online",
         dedupe: "online",
         causalOrder: "online",
       };
     case "dedupe_bypass":
       return {
         label: inOutage ? "dedupe_outage" : "healthy_or_recovery",
+        transport: "online",
         dedupe: inOutage ? "offline" : "online",
         causalOrder: "online",
       };
@@ -129,12 +158,37 @@ function resolveMonitorScenarioSnapshot(input: {
     case "replay_retry":
       return {
         label: inOutage ? "order_outage" : "healthy_or_recovery",
+        transport: "online",
         dedupe: "online",
         causalOrder: inOutage ? "offline" : "online",
       };
     case "dual_outage":
       return {
         label: inOutage ? "dual_outage" : "healthy_or_recovery",
+        transport: "online",
+        dedupe: inOutage ? "offline" : "online",
+        causalOrder: inOutage ? "offline" : "online",
+      };
+    case "transport_dedupe_outage":
+      return {
+        label: inOutage ? "transport_dedupe_outage" : "healthy_or_recovery",
+        transport: inOutage ? "offline" : "online",
+        dedupe: inOutage ? "offline" : "online",
+        causalOrder: "online",
+      };
+    case "transport_order_outage":
+      return {
+        label: inOutage ? "transport_order_outage" : "healthy_or_recovery",
+        transport: inOutage ? "offline" : "online",
+        dedupe: "online",
+        causalOrder: inOutage ? "offline" : "online",
+      };
+    case "transport_dedupe_order_outage":
+      return {
+        label: inOutage
+          ? "transport_dedupe_order_outage"
+          : "healthy_or_recovery",
+        transport: inOutage ? "offline" : "online",
         dedupe: inOutage ? "offline" : "online",
         causalOrder: inOutage ? "offline" : "online",
       };

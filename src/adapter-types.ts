@@ -25,6 +25,7 @@ export interface HarnessAdapterOptions {
   nodeIds: string[];
   runDir: string;
   log?: (message: string) => void;
+  maxInFlightSendsPerPeer?: number;
 }
 
 export interface HarnessAdapter {
@@ -36,6 +37,15 @@ export interface HarnessAdapter {
    */
   stop(): Promise<void>;
   send(event: SimulationEvent): Promise<void>;
+  /**
+   * Explicitly disconnects or reconnects one harness node for published
+   * transport fault scenarios. Sends accepted while disconnected settle after
+   * the node reconnects.
+   */
+  setNodeConnectivity?(
+    nodeId: string,
+    state: "connected" | "disconnected",
+  ): Promise<void>;
   onEvent(
     handler: (event: SimulationEvent, context: HarnessEventContext) => void,
   ): () => void;

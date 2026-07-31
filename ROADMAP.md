@@ -1,6 +1,6 @@
 # Roadmap
 
-## Current Release: `v0.3.1` Shutdown and Stack Contract
+## Current Release: `v0.3.2` Shutdown and Stack Contract
 
 ### Goal
 
@@ -46,7 +46,7 @@ The monitor stage is optional for baseline runs and required for monitor-aware s
 - monitor rows, tracked operations, and lifecycle queue depth finish at zero
 - the intentional negative control exits non-zero for its defined contract reason
 - CI passes on Node 22 and Node 24; the single npm publish job runs on Node 24
-- README, roadmap, changelog, package metadata, lockfile, profiles, and artifacts agree on `0.3.1`
+- README, roadmap, changelog, package metadata, lockfile, profiles, and artifacts agree on `0.3.2`
 
 ## Following Iteration: Stricter Memory Model
 

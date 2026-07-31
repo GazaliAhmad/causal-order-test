@@ -20,7 +20,12 @@ import {
   type SimulationEvent,
 } from "./deployment-common.js";
 import { createMonitorOutageController } from "./monitor-faults.js";
-import { resolveMonitorScenario } from "./monitor-scenarios.js";
+import {
+  monitorScenarioIncludesDedupeOutage,
+  monitorScenarioIncludesOrderOutage,
+  monitorScenarioIncludesTransport,
+  resolveMonitorScenario,
+} from "./monitor-scenarios.js";
 import { loadHarnessPipeline } from "./pipeline-loader.js";
 import {
   ShutdownCoordinator,
@@ -78,6 +83,7 @@ type NodeState = {
   recentLocal: RecentEvent[];
   stats: NodeStats;
   lastScheduledSendAtMs: bigint;
+  darkActive: boolean;
 };
 
 type RecentEvent = {
@@ -200,7 +206,11 @@ async function main(): Promise<void> {
     return;
   }
 
-  const { adapterModule, runtimeConfig: baseConfig } = maybeHarnessConfig;
+  const {
+    adapterModule,
+    adapterOptions,
+    runtimeConfig: baseConfig,
+  } = maybeHarnessConfig;
   const pipeline = await loadHarnessPipeline(baseConfig.pipelineModule ?? null);
   const wallStartMs = Date.now();
   const artifacts = buildRunArtifacts(baseConfig, wallStartMs);
@@ -219,6 +229,7 @@ async function main(): Promise<void> {
       {
         ...serializeConfig(runtimeConfig),
         adapterModule,
+        adapterOptions,
       },
       null,
       2,
@@ -235,6 +246,7 @@ async function main(): Promise<void> {
     nodeIds: runtimeConfig.nodeIds,
     runDir: runtimeConfig.artifacts.runDir,
     log,
+    ...adapterOptions,
   });
 
   const eventQueue = new AsyncQueue<SimulationEvent>();
@@ -243,7 +255,7 @@ async function main(): Promise<void> {
     config: runtimeConfig.dedupeConfig,
     nowProvider: () => clock.simulationNowMs(),
   });
-  const summary = createSummary(runtimeConfig, adapterModule);
+  const summary = createSummary(runtimeConfig, adapterModule, adapterOptions);
   const shouldFailNextReplayDelivery =
     runtimeConfig.monitorConfig.enabled &&
     runtimeConfig.monitorConfig.scenarioId === "monitor-replay-retry-backoff";
@@ -355,6 +367,8 @@ async function main(): Promise<void> {
       runtimeConfig.monitorConfig.moduleSpecifier ?? null;
     summary.monitor.scenarioId = runtimeConfig.monitorConfig.scenarioId ?? null;
   }
+  let scenarioTransportFaultActive = false;
+  const scenarioTransportNodeId = runtimeConfig.nodeIds[0];
   const monitorOutageController = createMonitorOutageController({
     elapsedMs: () => clock.simulationNowMs() - clock.simulatedStartMs,
     monitorAdapter,
@@ -362,7 +376,26 @@ async function main(): Promise<void> {
     durationMs: runtimeConfig.durationMs,
     steadyForMs: runtimeConfig.steadyForMs,
     now: () => clock.simulationNowMs(),
+    setTransportState:
+      typeof adapter.setNodeConnectivity === "function"
+        ? async (state) => {
+            if (state === "offline") {
+              scenarioTransportFaultActive = true;
+            }
+            await adapter.setNodeConnectivity?.(
+              scenarioTransportNodeId,
+              state === "offline" ? "disconnected" : "connected",
+            );
+            if (state === "online") {
+              scenarioTransportFaultActive = false;
+            }
+          }
+        : undefined,
     onTransition: (component, state, snapshot, elapsedMs) => {
+      if (component === "transport" && state === "offline") {
+        summary.monitor.scenarioTransportOutages =
+          Number(summary.monitor.scenarioTransportOutages ?? 0) + 1;
+      }
       appendMonitorHealth(runtimeConfig, clock, "scenario_transition", {
         component,
         state,
@@ -418,6 +451,7 @@ async function main(): Promise<void> {
         jitterSpikeDelaysApplied: 0,
       },
       lastScheduledSendAtMs: 0n,
+      darkActive: false,
     };
     nodeStates.set(nodeId, state);
     summary.transport.nodeStats[nodeId] = state.stats;
@@ -453,10 +487,12 @@ async function main(): Promise<void> {
     if (monitorAdapter) {
       monitorOperations.run(async () => {
         await monitorOutageController?.tick();
-        monitorAdapter?.observeHeartbeat("transport", ingestedAt, {
-          eventId: event.id,
-          nodeId: event.nodeId,
-        });
+        if (!scenarioTransportFaultActive) {
+          monitorAdapter?.observeHeartbeat("transport", ingestedAt, {
+            eventId: event.id,
+            nodeId: event.nodeId,
+          });
+        }
         await monitorAdapter?.ingest(enrichedEvent);
         summary.monitor.lastSnapshot = monitorAdapter?.getSnapshot() ?? null;
       });
@@ -1032,67 +1068,73 @@ async function runNodeLoop({
   scheduledTimeouts: Set<NodeJS.Timeout>;
   shouldStop: () => boolean;
 }): Promise<void> {
-  while (!shouldStop() && clock.simulationNowMs() < clock.simulatedEndMs) {
-    const phase = samplePhase(clock, runtimeConfig, clock.simulationNowMs());
-    const totalRate =
-      phase === "steady"
-        ? runtimeConfig.eventsPerSecond
-        : runtimeConfig.eventsPerSecond *
-          runtimeConfig.chaosMultiplier *
-          randomBetween(
-            runtimeConfig.workloadProfile.phaseRates.chaosJitterMin,
-            runtimeConfig.workloadProfile.phaseRates.chaosJitterMax,
-          );
-    const nodeRate = Math.max(
-      0.25,
-      totalRate *
-        resolveConfiguredNodeRateShare(
-          runtimeConfig.nodeIds,
-          runtimeConfig.workloadProfile.nodeWeights,
-          nodeState.nodeId,
-        ),
-    );
+  try {
+    while (!shouldStop() && clock.simulationNowMs() < clock.simulatedEndMs) {
+      const phase = samplePhase(clock, runtimeConfig, clock.simulationNowMs());
+      const totalRate =
+        phase === "steady"
+          ? runtimeConfig.eventsPerSecond
+          : runtimeConfig.eventsPerSecond *
+            runtimeConfig.chaosMultiplier *
+            randomBetween(
+              runtimeConfig.workloadProfile.phaseRates.chaosJitterMin,
+              runtimeConfig.workloadProfile.phaseRates.chaosJitterMax,
+            );
+      const nodeRate = Math.max(
+        0.25,
+        totalRate *
+          resolveConfiguredNodeRateShare(
+            runtimeConfig.nodeIds,
+            runtimeConfig.workloadProfile.nodeWeights,
+            nodeState.nodeId,
+          ),
+      );
 
-    await sleepForSimulatedGap(sampleIntervalMs(nodeRate), runtimeConfig.timeScale);
-    const now = clock.simulationNowMs();
-    if (shouldStop() || now >= clock.simulatedEndMs) {
-      break;
-    }
+      await sleepForSimulatedGap(
+        sampleIntervalMs(nodeRate),
+        runtimeConfig.timeScale,
+      );
+      const now = clock.simulationNowMs();
+      if (shouldStop() || now >= clock.simulatedEndMs) {
+        break;
+      }
 
-    const eventRecord = createEventRecord(nodeState, runtimeConfig, phase, now, recentGlobal);
-    summary.simulation.generated += 1;
-    rememberRecent(nodeState.recentLocal, eventRecord.recentEvent, 48);
-    rememberRecent(recentGlobal, eventRecord.recentEvent, 256);
+      await syncAdapterNodeDarkState({
+        adapter,
+        clock,
+        runtimeConfig,
+        nodeState,
+        now,
+      });
+      if (nodeState.darkActive) {
+        continue;
+      }
 
-    const baseDelayMs = sampleDeliveryDelayMs(runtimeConfig, phase);
-    const maxAllowedDelayMs = (clock.simulatedEndMs - now) + runtimeConfig.maxTailDrainMs;
-    const firstSendAtMs = chooseSendTime(
-      nodeState,
-      phase,
-      now + (baseDelayMs > maxAllowedDelayMs ? maxAllowedDelayMs : baseDelayMs),
-      runtimeConfig,
-    );
+      const eventRecord = createEventRecord(
+        nodeState,
+        runtimeConfig,
+        phase,
+        now,
+        recentGlobal,
+      );
+      summary.simulation.generated += 1;
+      rememberRecent(nodeState.recentLocal, eventRecord.recentEvent, 48);
+      rememberRecent(recentGlobal, eventRecord.recentEvent, 256);
 
-    scheduleSend({
-      adapter,
-      clock,
-      runtimeConfig,
-      event: eventRecord.event,
-      nodeState,
-      summary,
-      pendingTracker,
-      scheduledTimeouts,
-      sendAtMs: firstSendAtMs,
-      isDuplicate: false,
-    });
+      const baseDelayMs = applyAdapterNodeJitter(
+        sampleDeliveryDelayMs(runtimeConfig, phase),
+        runtimeConfig,
+        nodeState,
+      );
+      const maxAllowedDelayMs =
+        clock.simulatedEndMs - now + runtimeConfig.maxTailDrainMs;
+      const firstSendAtMs = chooseSendTime(
+        nodeState,
+        phase,
+        now + (baseDelayMs > maxAllowedDelayMs ? maxAllowedDelayMs : baseDelayMs),
+        runtimeConfig,
+      );
 
-    const duplicateChance =
-      phase === "steady"
-        ? runtimeConfig.workloadProfile.duplicates.steadyChance
-        : runtimeConfig.workloadProfile.duplicates.chaoticChance;
-    if (Math.random() < duplicateChance) {
-      const duplicateDelayMs = sampleDeliveryDelayMs(runtimeConfig, "chaotic") + 250n;
-      const duplicateSendAtMs = firstSendAtMs + duplicateDelayMs;
       scheduleSend({
         adapter,
         clock,
@@ -1102,14 +1144,125 @@ async function runNodeLoop({
         summary,
         pendingTracker,
         scheduledTimeouts,
-        sendAtMs:
-          duplicateSendAtMs > clock.simulatedEndMs + runtimeConfig.maxTailDrainMs
-            ? clock.simulatedEndMs + runtimeConfig.maxTailDrainMs
-            : duplicateSendAtMs,
-        isDuplicate: true,
+        sendAtMs: firstSendAtMs,
+        isDuplicate: false,
       });
+
+      const duplicateChance =
+        phase === "steady"
+          ? runtimeConfig.workloadProfile.duplicates.steadyChance
+          : runtimeConfig.workloadProfile.duplicates.chaoticChance;
+      if (Math.random() < duplicateChance) {
+        const duplicateDelayMs =
+          applyAdapterNodeJitter(
+            sampleDeliveryDelayMs(runtimeConfig, "chaotic"),
+            runtimeConfig,
+            nodeState,
+          ) + 250n;
+        const duplicateSendAtMs = firstSendAtMs + duplicateDelayMs;
+        scheduleSend({
+          adapter,
+          clock,
+          runtimeConfig,
+          event: eventRecord.event,
+          nodeState,
+          summary,
+          pendingTracker,
+          scheduledTimeouts,
+          sendAtMs:
+            duplicateSendAtMs > clock.simulatedEndMs + runtimeConfig.maxTailDrainMs
+              ? clock.simulatedEndMs + runtimeConfig.maxTailDrainMs
+              : duplicateSendAtMs,
+          isDuplicate: true,
+        });
+      }
+    }
+  } finally {
+    if (nodeState.darkActive) {
+      await adapter.setNodeConnectivity?.(nodeState.nodeId, "connected");
+      nodeState.darkActive = false;
+      nodeState.stats.reconnects += 1;
     }
   }
+}
+
+async function syncAdapterNodeDarkState({
+  adapter,
+  clock,
+  runtimeConfig,
+  nodeState,
+  now,
+}: {
+  adapter: HarnessAdapter;
+  clock: ReturnType<typeof createSimulationClock>;
+  runtimeConfig: RuntimeConfigWithArtifacts;
+  nodeState: NodeState;
+  now: bigint;
+}): Promise<void> {
+  const faultInjection = runtimeConfig.faultInjection;
+  const darkNodeIndex = faultInjection.darkNodeIds.indexOf(nodeState.nodeId);
+  if (darkNodeIndex < 0 || faultInjection.darkDurationMs <= 0n) {
+    return;
+  }
+  if (typeof adapter.setNodeConnectivity !== "function") {
+    throw new Error(
+      "The configured adapter does not support node dark-window connectivity control",
+    );
+  }
+
+  const firstDarkStartMs =
+    clock.simulatedStartMs +
+    faultInjection.darkStartAfterMs +
+    faultInjection.darkStaggerMs * BigInt(darkNodeIndex);
+  const shouldBeDark =
+    now >= firstDarkStartMs &&
+    (now - firstDarkStartMs) % faultInjection.darkIntervalMs <
+      faultInjection.darkDurationMs;
+  if (shouldBeDark === nodeState.darkActive) {
+    return;
+  }
+
+  await adapter.setNodeConnectivity(
+    nodeState.nodeId,
+    shouldBeDark ? "disconnected" : "connected",
+  );
+  nodeState.darkActive = shouldBeDark;
+  if (shouldBeDark) {
+    nodeState.stats.darkWindowsEntered += 1;
+  } else {
+    nodeState.stats.reconnects += 1;
+  }
+}
+
+function applyAdapterNodeJitter(
+  delayMs: bigint,
+  runtimeConfig: RuntimeConfigWithArtifacts,
+  nodeState: NodeState,
+): bigint {
+  const faultInjection = runtimeConfig.faultInjection;
+  if (!faultInjection.jitterNodeIds.includes(nodeState.nodeId)) {
+    return delayMs;
+  }
+
+  let adjustedDelayMs =
+    delayMs +
+    BigInt(
+      randomInt(
+        Number(faultInjection.jitterExtraDelayMinMs),
+        Number(faultInjection.jitterExtraDelayMaxMs),
+      ),
+    );
+  nodeState.stats.jitterExtraDelaysApplied += 1;
+  if (Math.random() < faultInjection.jitterSpikeChance) {
+    adjustedDelayMs += BigInt(
+      randomInt(
+        Number(faultInjection.jitterSpikeMinMs),
+        Number(faultInjection.jitterSpikeMaxMs),
+      ),
+    );
+    nodeState.stats.jitterSpikeDelaysApplied += 1;
+  }
+  return adjustedDelayMs;
 }
 
 function scheduleSend({
@@ -1447,9 +1600,14 @@ function chooseFrom<T>(items: T[]): T {
 
 function buildAdapterHarnessConfig(argv: string[]):
   | { help: true; text: string }
-  | { adapterModule: string; runtimeConfig: RuntimeConfig } {
+  | {
+      adapterModule: string;
+      adapterOptions: { maxInFlightSendsPerPeer?: number };
+      runtimeConfig: RuntimeConfig;
+    } {
   const stripped: string[] = [];
   let adapterModule: string | null = null;
+  let maxInFlightSendsPerPeer: number | undefined;
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
@@ -1460,6 +1618,21 @@ function buildAdapterHarnessConfig(argv: string[]):
     }
     if (token.startsWith("--adapter=")) {
       adapterModule = token.slice("--adapter=".length);
+      continue;
+    }
+    if (token === "--adapter-max-in-flight-sends-per-peer") {
+      maxInFlightSendsPerPeer = parseAdapterPositiveInteger(
+        token,
+        argv[index + 1],
+      );
+      index += 1;
+      continue;
+    }
+    if (token.startsWith("--adapter-max-in-flight-sends-per-peer=")) {
+      maxInFlightSendsPerPeer = parseAdapterPositiveInteger(
+        "--adapter-max-in-flight-sends-per-peer",
+        token.slice("--adapter-max-in-flight-sends-per-peer=".length),
+      );
       continue;
     }
     stripped.push(token);
@@ -1475,6 +1648,8 @@ function buildAdapterHarnessConfig(argv: string[]):
         "",
         "Adapter:",
         "  --adapter <specifier>      Package name, subpath, or file path that exports a harness adapter factory",
+        "  --adapter-max-in-flight-sends-per-peer <n>",
+        "                             Optional per-peer send capacity passed to the adapter",
         "",
         HELP_TEXT,
       ].join("\n"),
@@ -1487,8 +1662,27 @@ function buildAdapterHarnessConfig(argv: string[]):
 
   return {
     adapterModule,
+    adapterOptions: {
+      ...(maxInFlightSendsPerPeer === undefined
+        ? {}
+        : { maxInFlightSendsPerPeer }),
+    },
     runtimeConfig: maybeConfig,
   };
+}
+
+function parseAdapterPositiveInteger(
+  label: string,
+  value: string | undefined,
+): number {
+  if (value === undefined || value.trim().length === 0) {
+    throw new Error(`${label} requires a value`);
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`${label} must be a positive safe integer`);
+  }
+  return parsed;
 }
 
 async function loadAdapterFactory(specifier: string): Promise<HarnessAdapterFactory> {
@@ -1515,6 +1709,7 @@ async function loadAdapterFactory(specifier: string): Promise<HarnessAdapterFact
 function createSummary(
   config: RuntimeConfigWithArtifacts,
   adapterModule: string,
+  adapterOptions: { maxInFlightSendsPerPeer?: number },
 ): JsonRecord {
   return {
     outcome: {
@@ -1556,6 +1751,7 @@ function createSummary(
       nodeIds: config.nodeIds,
       model: "transport_adapter",
       adapterModule,
+      adapterOptions,
       profileName: config.workloadProfile?.name ?? "unknown",
       profileDescription: config.workloadProfile?.description ?? "",
       profileSource: config.profileSource ?? null,
@@ -1617,6 +1813,7 @@ function createSummary(
       replayState: "idle",
       routingModes: {} as Record<string, number>,
       deliveryModes: {} as Record<string, number>,
+      scenarioTransportOutages: 0,
       replayFailureInjected: false,
       lastSnapshot: null as JsonRecord | null,
       lastReplaySnapshot: null as JsonRecord | null,
@@ -1711,6 +1908,20 @@ function deriveScenarioVerdict(
   const duplicateErrors = Number(summary.stream.byAnomalyType.duplicate_event ?? 0);
   const generated = Number(summary.simulation.generated ?? 0);
   const ordered = Number(summary.stream.orderedEvents ?? 0);
+  if (
+    config.faultInjection.jitterNodeIds.length > 0 &&
+    Number(summary.simulation.jitterExtraDelaysApplied ?? 0) === 0
+  ) {
+    reasons.push("configured node jitter was not exercised");
+  }
+  if (config.faultInjection.darkNodeIds.length > 0) {
+    if (Number(summary.simulation.darkWindowsEntered ?? 0) === 0) {
+      reasons.push("configured node dark window was not exercised");
+    }
+    if (Number(summary.simulation.reconnects ?? 0) === 0) {
+      reasons.push("configured dark node did not reconnect");
+    }
+  }
 
   if (!config.monitorConfig.enabled) {
     if (duplicateErrors > 0) {
@@ -1746,48 +1957,59 @@ function deriveScenarioVerdict(
     if (sawBuffer || sawFullOutageBuffer || sawReplay) {
       reasons.push("healthy monitor run unexpectedly buffered or replayed work");
     }
-  } else if (scenario.kind === "transport_outage") {
-    if (Number(summary.transport.peerStatesByStatus.disconnected ?? 0) === 0) {
-      reasons.push("transport-outage scenario did not observe a disconnected peer");
-    }
-    if (sawBypass) {
-      reasons.push("transport-outage scenario unexpectedly used dedupe bypass");
-    }
-  } else if (scenario.kind === "dedupe_bypass") {
-    if (!sawBypass) {
-      reasons.push("dedupe-bypass scenario did not observe dedupe bypass");
-    }
-    if (!endedDrained) {
-      reasons.push("dedupe-bypass scenario ended with pending monitor rows");
-    }
-    return {
-      verdict:
-        reasons.length === 0
-          ? "pass_with_expected_degradation"
-          : "fail_contract",
-      reasons:
-        reasons.length === 0
-          ? [
-              `dedupe bypass was exercised; ${duplicateErrors} duplicate_event anomalies were observed outside dedupe`,
-            ]
-          : reasons,
-    };
   } else {
-    if (scenario.kind === "dual_outage") {
-      if (!sawFullOutageBuffer) {
-        reasons.push(`${scenarioId} did not observe full-outage buffering`);
+    if (monitorScenarioIncludesTransport(scenario)) {
+      if (Number(summary.monitor.scenarioTransportOutages ?? 0) === 0) {
+        reasons.push(`${scenarioId} did not inject a mid-run transport outage`);
       }
-    } else if (!sawBuffer) {
-      reasons.push(`${scenarioId} did not observe order buffering`);
+      if (Number(summary.transport.peerStatesByStatus.disconnected ?? 0) === 0) {
+        reasons.push(`${scenarioId} did not observe a disconnected peer`);
+      }
     }
-    if (!sawReplay) {
-      reasons.push(`${scenarioId} did not observe replay through dedupe`);
+
+    const includesDedupe = monitorScenarioIncludesDedupeOutage(scenario);
+    const includesOrder = monitorScenarioIncludesOrderOutage(scenario);
+
+    if (includesDedupe && !includesOrder) {
+      if (!sawBypass) {
+        reasons.push(`${scenarioId} did not observe dedupe bypass`);
+      }
+      if (!endedDrained) {
+        reasons.push(`${scenarioId} ended with pending monitor rows`);
+      }
+      return {
+        verdict:
+          reasons.length === 0
+            ? "pass_with_expected_degradation"
+            : "fail_contract",
+        reasons:
+          reasons.length === 0
+            ? [
+                `dedupe bypass was exercised; ${duplicateErrors} duplicate_event anomalies were observed outside dedupe`,
+              ]
+            : reasons,
+      };
     }
-    if (sawBypass) {
+
+    if (includesOrder) {
+      if (includesDedupe) {
+        if (!sawFullOutageBuffer) {
+          reasons.push(`${scenarioId} did not observe full-outage buffering`);
+        }
+      } else if (!sawBuffer) {
+        reasons.push(`${scenarioId} did not observe order buffering`);
+      }
+      if (!sawReplay) {
+        reasons.push(`${scenarioId} did not observe replay through dedupe`);
+      }
+      if (sawBypass) {
+        reasons.push(`${scenarioId} unexpectedly used dedupe bypass`);
+      }
+      if (!endedDrained) {
+        reasons.push(`${scenarioId} ended with pending monitor rows`);
+      }
+    } else if (sawBypass) {
       reasons.push(`${scenarioId} unexpectedly used dedupe bypass`);
-    }
-    if (!endedDrained) {
-      reasons.push(`${scenarioId} ended with pending monitor rows`);
     }
   }
 
@@ -1828,7 +2050,11 @@ function resolveMonitorScenarioContract(
       duplicateErrorsPermitted: false,
     };
   }
-  if (scenario.kind === "transport_outage") {
+  if (
+    monitorScenarioIncludesTransport(scenario) &&
+    !monitorScenarioIncludesDedupeOutage(scenario) &&
+    !monitorScenarioIncludesOrderOutage(scenario)
+  ) {
     return {
       expectedRouting: ["normal"],
       expectedTransportStates: ["disconnected", "connected"],
@@ -1839,9 +2065,15 @@ function resolveMonitorScenarioContract(
       duplicateErrorsPermitted: false,
     };
   }
-  if (scenario.kind === "dedupe_bypass") {
+  if (
+    monitorScenarioIncludesDedupeOutage(scenario) &&
+    !monitorScenarioIncludesOrderOutage(scenario)
+  ) {
     return {
       expectedRouting: ["normal", "dedupe_bypass_throttled"],
+      ...(monitorScenarioIncludesTransport(scenario)
+        ? { expectedTransportStates: ["disconnected", "connected"] }
+        : {}),
       bypassPermitted: true,
       bufferingRequired: false,
       replayRequired: false,
@@ -1849,9 +2081,12 @@ function resolveMonitorScenarioContract(
       duplicateErrorsPermitted: true,
     };
   }
-  if (scenario.kind === "dual_outage") {
+  if (monitorScenarioIncludesDedupeOutage(scenario)) {
     return {
       expectedRouting: ["normal", "full_outage_buffer", "replay_through_dedupe"],
+      ...(monitorScenarioIncludesTransport(scenario)
+        ? { expectedTransportStates: ["disconnected", "connected"] }
+        : {}),
       bypassPermitted: false,
       bufferingRequired: true,
       replayRequired: true,
@@ -1861,6 +2096,9 @@ function resolveMonitorScenarioContract(
   }
   return {
     expectedRouting: ["normal", "order_buffer_only", "replay_through_dedupe"],
+    ...(monitorScenarioIncludesTransport(scenario)
+      ? { expectedTransportStates: ["disconnected", "connected"] }
+      : {}),
     bypassPermitted: false,
     bufferingRequired: true,
     replayRequired: true,

@@ -2,7 +2,7 @@
 
 Qualify the `causal-order` package stack under transport faults, downstream outages, dedupe bypass, buffered recovery, and replay. `@causal-order/testing` drives installed packages, records operational evidence, and produces scenario-aware verdicts.
 
-Published package version: `v0.3.1`
+Published package version: `v0.3.2`
 
 ## Stack Position
 
