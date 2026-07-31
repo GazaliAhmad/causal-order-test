@@ -2,6 +2,23 @@
 
 All notable changes to `@causal-order/testing` will be documented in this file.
 
+## 0.3.2
+
+- Added canonical transport+dedupe, transport+causal-order, and
+  transport+dedupe+causal-order monitor scenarios for adapter-runtime tests.
+- Replaced shutdown-only transport evidence with explicit mid-run disconnect
+  and reconnect injection through the published transport testing adapter.
+- Applied `--jitter-nodes` and `--dark-nodes` in adapter-runtime runs, including
+  real adapter connectivity transitions, observable node-fault counters, and
+  verdict gates that reject configured-but-unexercised node faults.
+- Added `--adapter-max-in-flight-sends-per-peer` and retained the configured
+  value in run evidence, allowing transport-outage qualification to size the
+  existing pressure guard without reducing load.
+- Added scenario-aware verdict gates and accelerated composition coverage for
+  transport-only and overlapping transport scenarios.
+- Kept packed-stack qualification compatible with both array-shaped and
+  package-keyed `npm pack --json` output.
+
 ## 0.3.1
 
 - Ordered shutdown so ingress and the transport callback barrier complete before terminal monitor recovery, lifecycle draining, ordering closure, evidence capture, and verdict derivation.

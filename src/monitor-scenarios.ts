@@ -4,6 +4,9 @@ export type CanonicalMonitorScenarioId =
   | "monitor-dedupe-outage"
   | "monitor-order-outage"
   | "monitor-dual-outage"
+  | "monitor-transport-dedupe-outage"
+  | "monitor-transport-order-outage"
+  | "monitor-transport-dedupe-order-outage"
   | "monitor-replay-retry-backoff";
 
 export type MonitorScenarioKind =
@@ -12,6 +15,9 @@ export type MonitorScenarioKind =
   | "dedupe_bypass"
   | "order_outage"
   | "dual_outage"
+  | "transport_dedupe_outage"
+  | "transport_order_outage"
+  | "transport_dedupe_order_outage"
   | "replay_retry";
 
 export interface MonitorScenarioDefinition {
@@ -46,6 +52,21 @@ export const monitorScenarioDefinitions: readonly MonitorScenarioDefinition[] =
       id: "monitor-dual-outage",
       kind: "dual_outage",
       aliases: [],
+    },
+    {
+      id: "monitor-transport-dedupe-outage",
+      kind: "transport_dedupe_outage",
+      aliases: [],
+    },
+    {
+      id: "monitor-transport-order-outage",
+      kind: "transport_order_outage",
+      aliases: [],
+    },
+    {
+      id: "monitor-transport-dedupe-order-outage",
+      kind: "transport_dedupe_order_outage",
+      aliases: ["monitor-all-outages"],
     },
     {
       id: "monitor-replay-retry-backoff",
@@ -84,4 +105,38 @@ export function resolveMonitorScenarioId(
   scenarioId: string | null,
 ): CanonicalMonitorScenarioId | null {
   return resolveMonitorScenario(scenarioId)?.id ?? null;
+}
+
+export function monitorScenarioIncludesTransport(
+  scenario: MonitorScenarioDefinition | null,
+): boolean {
+  return (
+    scenario?.kind === "transport_outage" ||
+    scenario?.kind === "transport_dedupe_outage" ||
+    scenario?.kind === "transport_order_outage" ||
+    scenario?.kind === "transport_dedupe_order_outage"
+  );
+}
+
+export function monitorScenarioIncludesDedupeOutage(
+  scenario: MonitorScenarioDefinition | null,
+): boolean {
+  return (
+    scenario?.kind === "dedupe_bypass" ||
+    scenario?.kind === "dual_outage" ||
+    scenario?.kind === "transport_dedupe_outage" ||
+    scenario?.kind === "transport_dedupe_order_outage"
+  );
+}
+
+export function monitorScenarioIncludesOrderOutage(
+  scenario: MonitorScenarioDefinition | null,
+): boolean {
+  return (
+    scenario?.kind === "order_outage" ||
+    scenario?.kind === "dual_outage" ||
+    scenario?.kind === "replay_retry" ||
+    scenario?.kind === "transport_order_outage" ||
+    scenario?.kind === "transport_dedupe_order_outage"
+  );
 }

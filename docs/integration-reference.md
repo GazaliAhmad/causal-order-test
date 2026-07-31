@@ -1,6 +1,6 @@
 # `@causal-order/testing` Integration Reference
 
-This document retains the detailed integration, adapter, reporting, and operational material separated from the npm-facing README in the `0.3.0` release line and updated for the `0.3.1` terminal-shutdown contract.
+This document retains the detailed integration, adapter, reporting, and operational material separated from the npm-facing README in the `0.3.0` release line, updated for the `0.3.1` terminal-shutdown contract and the `0.3.2` explicit transport-fault scenarios.
 
 ## Package and stack ownership
 
@@ -47,6 +47,7 @@ npm install @causal-order/testing @causal-order/transport @causal-order/dedupe c
 
 causal-order-testing-adapter-runtime \
   --adapter @causal-order/transport/testing \
+  --adapter-max-in-flight-sends-per-peer 4096 \
   --duration 20m \
   --time-scale 60 \
   --profile expected-production-3way-mesh
@@ -219,6 +220,9 @@ Focused provider-related exports are available from:
 | --- | --- |
 | `monitor-healthy-rolling-4h` | normal flow, no bypass, no recovery replay |
 | `monitor-transport-outage-burst` | transport disconnect/reconnect evidence without invented downstream degradation |
+| `monitor-transport-dedupe-outage` | overlapping transport disconnect and dedupe outage with scenario-aware bypass evidence |
+| `monitor-transport-order-outage` | overlapping transport disconnect and causal-order outage with buffered recovery |
+| `monitor-transport-dedupe-order-outage` | overlapping transport, dedupe, and causal-order outage with full-outage recovery |
 | `monitor-dedupe-outage` | throttled dedupe bypass with explicitly permitted duplicate exposure |
 | `monitor-order-outage` | order buffering followed by replay through restored dedupe |
 | `monitor-dual-outage` | full-outage buffering followed by replay through restored dedupe |

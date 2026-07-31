@@ -260,6 +260,26 @@ function assertMonitorScenarioCatalog() {
     ["monitor-dedupe-bypass", "monitor-dedupe-outage", "dedupe_bypass"],
     ["monitor-order-outage", "monitor-order-outage", "order_outage"],
     [
+      "monitor-transport-dedupe-outage",
+      "monitor-transport-dedupe-outage",
+      "transport_dedupe_outage",
+    ],
+    [
+      "monitor-transport-order-outage",
+      "monitor-transport-order-outage",
+      "transport_order_outage",
+    ],
+    [
+      "monitor-transport-dedupe-order-outage",
+      "monitor-transport-dedupe-order-outage",
+      "transport_dedupe_order_outage",
+    ],
+    [
+      "monitor-all-outages",
+      "monitor-transport-dedupe-order-outage",
+      "transport_dedupe_order_outage",
+    ],
+    [
       "monitor-recovery-through-dedupe",
       "monitor-order-outage",
       "order_outage",

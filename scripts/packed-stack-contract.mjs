@@ -6,6 +6,9 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const packageManifest = JSON.parse(
+  await readFile(resolve(repoRoot, "package.json"), "utf8"),
+);
 const temporaryRoot = await mkdtemp(
   join(tmpdir(), "causal-order-testing-packed-stack-"),
 );
@@ -18,7 +21,10 @@ try {
     temporaryRoot,
   ], repoRoot);
   const packRecords = JSON.parse(packResult.stdout);
-  const fileName = packRecords[0]?.filename;
+  const packRecord = Array.isArray(packRecords)
+    ? packRecords[0]
+    : packRecords["@causal-order/testing"] ?? Object.values(packRecords)[0];
+  const fileName = packRecord?.filename;
   assert.equal(typeof fileName, "string", "npm pack did not report a tarball name");
   const tarballPath = join(temporaryRoot, fileName);
 
@@ -60,7 +66,7 @@ try {
       "utf8",
     ),
   );
-  assert.equal(installedManifest.version, "0.3.1");
+  assert.equal(installedManifest.version, packageManifest.version);
   assert.deepEqual(installedManifest.engines, { node: ">=22.13.0" });
 
   run(process.execPath, [join(temporaryRoot, "consumer.mjs")], temporaryRoot);
