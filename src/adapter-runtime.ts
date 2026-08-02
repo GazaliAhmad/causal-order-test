@@ -19,7 +19,10 @@ import {
   type RuntimeConfig,
   type SimulationEvent,
 } from "./deployment-common.js";
-import { createMonitorOutageController } from "./monitor-faults.js";
+import {
+  createMonitorOutageController,
+  deriveReplayRetentionRequirement,
+} from "./monitor-faults.js";
 import {
   monitorScenarioIncludesDedupeOutage,
   monitorScenarioIncludesOrderOutage,
@@ -242,20 +245,24 @@ async function main(): Promise<void> {
   };
 
   const adapterFactory = await loadAdapterFactory(adapterModule);
-  const adapter = await adapterFactory({
-    nodeIds: runtimeConfig.nodeIds,
-    runDir: runtimeConfig.artifacts.runDir,
-    log,
-    ...adapterOptions,
-  });
-
   const eventQueue = new AsyncQueue<SimulationEvent>();
   const monitorOperations = new AsyncOperationTracker();
   const dedupeGate = pipeline.createDedupeAdapter({
     config: runtimeConfig.dedupeConfig,
     nowProvider: () => clock.simulationNowMs(),
   });
+  const replayRetention = prepareDedupeReplayRetention({
+    runtimeConfig,
+    dedupeGate,
+  });
+  const adapter = await adapterFactory({
+    nodeIds: runtimeConfig.nodeIds,
+    runDir: runtimeConfig.artifacts.runDir,
+    log,
+    ...adapterOptions,
+  });
   const summary = createSummary(runtimeConfig, adapterModule, adapterOptions);
+  summary.monitor.replayRetention = replayRetention;
   const shouldFailNextReplayDelivery =
     runtimeConfig.monitorConfig.enabled &&
     runtimeConfig.monitorConfig.scenarioId === "monitor-replay-retry-backoff";
@@ -1596,6 +1603,65 @@ function rememberRecent<T>(bucket: T[], value: T, limit: number): void {
 
 function chooseFrom<T>(items: T[]): T {
   return items[Math.floor(Math.random() * items.length)];
+}
+
+function prepareDedupeReplayRetention(options: {
+  runtimeConfig: RuntimeConfigWithArtifacts;
+  dedupeGate: HarnessDedupeAdapter;
+}): JsonRecord | null {
+  const scenario = resolveMonitorScenario(
+    options.runtimeConfig.monitorConfig.scenarioId,
+  );
+  if (
+    !options.runtimeConfig.monitorConfig.enabled ||
+    !monitorScenarioIncludesOrderOutage(scenario)
+  ) {
+    return null;
+  }
+
+  const requirement = deriveReplayRetentionRequirement({
+    durationMs: options.runtimeConfig.durationMs,
+    steadyForMs: options.runtimeConfig.steadyForMs,
+  });
+  const requiredWindowSeconds = Number(
+    (requirement.requiredRetentionMs + 999n) / 1_000n,
+  );
+  const beforeSeconds = Number(
+    options.dedupeGate.getStats().activeWindowSeconds,
+  );
+
+  if (
+    (!Number.isFinite(beforeSeconds) ||
+      beforeSeconds < requiredWindowSeconds) &&
+    typeof options.dedupeGate.updateWindow !== "function"
+  ) {
+    throw new Error(
+      `${scenario?.id ?? "order-outage"} requires ${requiredWindowSeconds}s of dedupe retention, but the adapter does not expose updateWindow(); configure a bounded window that covers outage plus replay or use a durable identity ledger for an unbounded outage`,
+    );
+  }
+
+  options.dedupeGate.updateWindow?.(requiredWindowSeconds);
+  const activeWindowSeconds = Number(
+    options.dedupeGate.getStats().activeWindowSeconds,
+  );
+  if (
+    !Number.isFinite(activeWindowSeconds) ||
+    activeWindowSeconds < requiredWindowSeconds
+  ) {
+    throw new Error(
+      `${scenario?.id ?? "order-outage"} requires ${requiredWindowSeconds}s of dedupe retention (outage ${requirement.outageDurationMs}ms + replay margin ${requirement.replayMarginMs}ms), but the configured dedupe maximum only provided ${Number.isFinite(activeWindowSeconds) ? `${activeWindowSeconds}s` : "an unreported window"}; increase the bounded dedupe window or use a durable identity ledger for an unbounded outage`,
+    );
+  }
+
+  return {
+    status: "satisfied",
+    policy: "outage_horizon_plus_replay_margin",
+    outageDurationMs: requirement.outageDurationMs.toString(),
+    replayMarginMs: requirement.replayMarginMs.toString(),
+    requiredWindowSeconds,
+    activeWindowSeconds,
+    unboundedOutagePolicy: "durable_identity_ledger_required",
+  };
 }
 
 function buildAdapterHarnessConfig(argv: string[]):

@@ -1,6 +1,6 @@
 {
   "name": "@causal-order/testing",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Systems-testing and runtime-validation tooling for the causal-order stack.",
   "author": "Gazali Ahmad",
   "license": "MIT",

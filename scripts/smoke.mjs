@@ -210,6 +210,17 @@ async function main() {
         `Monitor-aware smoke lifecycle flush was ${monitorSummary?.monitor?.lifecycleFlush?.status ?? "missing"}.`,
       );
     }
+    if (monitorSummary?.monitor?.replayRetention?.status !== "satisfied") {
+      throw new Error(
+        `Monitor-aware smoke replay retention was ${monitorSummary?.monitor?.replayRetention?.status ?? "missing"}.`,
+      );
+    }
+    if (
+      Number(monitorSummary.monitor.replayRetention.activeWindowSeconds) <
+      Number(monitorSummary.monitor.replayRetention.requiredWindowSeconds)
+    ) {
+      throw new Error("Monitor-aware smoke activated insufficient replay retention.");
+    }
 
     const failedContractRun = runFolders
       .filter(

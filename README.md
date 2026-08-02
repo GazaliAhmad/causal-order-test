@@ -2,7 +2,7 @@
 
 Qualify the `causal-order` package stack under transport faults, downstream outages, dedupe bypass, buffered recovery, and replay. `@causal-order/testing` drives installed packages, records operational evidence, and produces scenario-aware verdicts.
 
-Published package version: `v0.3.2`
+Published package version: `v0.3.3`
 
 ## Stack Position
 
@@ -165,6 +165,14 @@ The core distinction is contractual:
 
 - `monitor-order-outage` buffers work and must replay through restored dedupe.
 - `monitor-dedupe-outage` permits monitor's throttled direct-to-order bypass; duplicates can reach causal ordering because dedupe is not on that degraded route.
+
+Order-outage scenarios also enforce replay retention before ingress starts. The
+runtime derives the bounded outage duration, adds a three-minute replay/drain
+margin, asks the dedupe adapter to activate that window, and verifies the
+reported active window. A configured maximum below the required horizon fails
+preflight. Deployments with an unbounded outage horizon require a durable
+processed-event identity ledger; a finite in-memory sliding window cannot make
+that guarantee.
 
 Compatibility aliases remain accepted:
 
