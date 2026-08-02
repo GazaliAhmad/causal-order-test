@@ -5,6 +5,31 @@ import {
   resolveMonitorScenario,
 } from "./monitor-scenarios.js";
 
+export const DEFAULT_REPLAY_RETENTION_MARGIN_MS = 180_000n;
+
+export function deriveReplayRetentionRequirement(options: {
+  durationMs: bigint;
+  steadyForMs: bigint;
+  replayMarginMs?: bigint;
+}): {
+  outageDurationMs: bigint;
+  replayMarginMs: bigint;
+  requiredRetentionMs: bigint;
+} {
+  const window = deriveOutageWindow(options.durationMs, options.steadyForMs);
+  const outageDurationMs = window.endOffsetMs - window.startOffsetMs;
+  const replayMarginMs =
+    options.replayMarginMs ?? DEFAULT_REPLAY_RETENTION_MARGIN_MS;
+  if (replayMarginMs < 0n) {
+    throw new Error("replayMarginMs must be non-negative");
+  }
+  return {
+    outageDurationMs,
+    replayMarginMs,
+    requiredRetentionMs: outageDurationMs + replayMarginMs,
+  };
+}
+
 type ControlledMonitorComponent = "transport" | "dedupe" | "causal-order";
 type ControlledMonitorState = "online" | "offline";
 
@@ -195,7 +220,7 @@ function resolveMonitorScenarioSnapshot(input: {
   }
 }
 
-function deriveOutageWindow(
+export function deriveOutageWindow(
   durationMs: bigint,
   steadyForMs: bigint,
 ): {

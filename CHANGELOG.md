@@ -2,18 +2,28 @@
 
 All notable changes to `@causal-order/testing` will be documented in this file.
 
-## 0.3.2
+## 0.3.3
 
-- Added canonical transport+dedupe, transport+causal-order, and
-  transport+dedupe+causal-order monitor scenarios for adapter-runtime tests.
-- Replaced shutdown-only transport evidence with explicit mid-run disconnect
-  and reconnect injection through the published transport testing adapter.
 - Applied `--jitter-nodes` and `--dark-nodes` in adapter-runtime runs, including
   real adapter connectivity transitions, observable node-fault counters, and
   verdict gates that reject configured-but-unexercised node faults.
 - Added `--adapter-max-in-flight-sends-per-peer` and retained the configured
   value in run evidence, allowing transport-outage qualification to size the
   existing pressure guard without reducing load.
+- Added a fail-closed replay-retention contract for every causal-order outage
+  scenario. The adapter runtime derives the bounded outage horizon, adds a
+  three-minute replay margin, requests that window from dedupe before ingress,
+  and verifies the active window actually satisfies it.
+- Recorded the required and active replay-retention windows in run evidence.
+  Configurations capped below the required horizon now fail during preflight;
+  unbounded outages explicitly require a durable processed-identity ledger.
+
+## 0.3.2
+
+- Added canonical transport+dedupe, transport+causal-order, and
+  transport+dedupe+causal-order monitor scenarios for adapter-runtime tests.
+- Replaced shutdown-only transport evidence with explicit mid-run disconnect
+  and reconnect injection through the published transport testing adapter.
 - Added scenario-aware verdict gates and accelerated composition coverage for
   transport-only and overlapping transport scenarios.
 - Kept packed-stack qualification compatible with both array-shaped and
